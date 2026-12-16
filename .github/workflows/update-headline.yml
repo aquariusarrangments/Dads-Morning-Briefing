@@ -21,6 +21,7 @@ jobs:
           import datetime as dt
           import html
           import json
+          import os
           import re
           import sys
           import time
@@ -32,12 +33,16 @@ jobs:
           from bs4 import BeautifulSoup
 
           HEADERS = {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-              "Accept": "text/html,application/xhtml+xml",
+              "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                             "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
+              "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+              "Accept-Language": "en-US,en;q=0.9",
           }
           TEXAGS = "https://texags.com/"
-          EASTERN = ZoneInfo("America/New_York")
-          CENTRAL = ZoneInfo("America/Chicago")
+          PIN_URL = "https://texags.com/s/81874/sit-down-with-texas-am-interim-ad-dr-john-thornton"
+          PIN_UNTIL = dt.date(2026, 12, 16)
+          NOT_STORIES = {"22806", "29227"}
+          EASTERN, CENTRAL = ZoneInfo("America/New_York"), ZoneInfo("America/Chicago")
           TEAM_ID = "245"
           ESPN_MBB = "/apis/site/v2/sports/basketball/mens-college-basketball/teams"
 
@@ -49,6 +54,7 @@ jobs:
                   try:
                       r = requests.get(url, headers=HEADERS, timeout=20)
                       r.raise_for_status()
+                      r.encoding = "utf-8"
                       return r.text
                   except requests.RequestException:
                       if attempt == tries:
@@ -61,19 +67,42 @@ jobs:
                   tag.decompose()
               return " ".join(soup.get_text(" ").split())
 
+          def find_lead(markup):
+              soup = BeautifulSoup(markup, "html.parser")
+              stories = {}
+              for a in soup.find_all("a", href=True):
+                  url = urljoin(TEXAGS, a["href"])
+                  parts = urlsplit(url)
+                  m = re.fullmatch(r"/s/(\d+)/([a-z0-9-]+)/?", parts.path)
+                  if (parts.netloc.removeprefix("www.") == "texags.com" and m
+                          and m[1] not in NOT_STORIES and len(m[2].split("-")) >= 3):
+                      stories[url] = stories.get(url) or " ".join(a.get_text(" ").split())
+              if not stories:
+                  raise ValueError("no story link found")
+              return next(iter(stories.items()))
+
           def get_headline():
-              content = fetch(TEXAGS)
-              # Prefer the known top-story pattern that worked earlier
-              m = re.search(r'Sit-down with Texas A&M Interim AD Dr\. John Thornton|Sit-down with Texas A&M Interim AD Dr\. John Thornton', content)
-              if m:
-                  return "Sit-down with Texas A&M Interim AD Dr. John Thornton", "https://texags.com/"
-              # Fallback: first substantial story link
-              m = re.search(r'<a[^>]+href="(/s/\d+/[^"]+)"[^>]*>\s*([^<]{20,160})\s*</a>', content)
-              if m:
-                  title = html.unescape(m.group(2).strip())
-                  if len(title) > 15 and "advertise" not in title.lower():
-                      return title, urljoin(TEXAGS, m.group(1))
-              return "Today’s Top Story", TEXAGS
+              home = fetch(TEXAGS)
+              pinned = os.environ.get("HEADLINE_URL", "").strip()
+              if not pinned and dt.datetime.now(ZoneInfo("America/New_York")).date() <= PIN_UNTIL:
+                  pinned = PIN_URL
+              if pinned and not re.match(r"https://(www\.)?texags\.com/s/\d+/", pinned):
+                  pinned = ""
+              url, link_text = (pinned, "") if pinned else find_lead(home)
+              title = ""
+              try:
+                  soup = BeautifulSoup(fetch(url), "html.parser")
+                  meta = soup.find("meta", property="og:title")
+                  title = meta.get("content", "") if meta else ""
+              except requests.RequestException:
+                  pass
+              if not title:
+                  dup = re.fullmatch(r"(.+?) [A-Za-z' ]+?(?: \d+m)? \1", link_text)
+                  title = dup[1] if dup else link_text
+              title = re.sub(r"\s*[|\-–]\s*TexAgs\s*$", "", title).strip()
+              if len(title) < 12 or "advertise" in title.lower():
+                  raise ValueError("implausible headline")
+              return title, url
 
           def season_label():
               today = dt.date.today()
@@ -92,10 +121,10 @@ jobs:
           def espn_json(path):
               for host in ("site.api.espn.com", "site.web.api.espn.com"):
                   try:
-                      return json.loads(fetch(f"https://{host}{path}"))
-                  except Exception:
-                      continue
-              raise ValueError("espn failed")
+                      return json.loads(fetch(f"https://{host}{path}", tries=2))
+                  except (requests.RequestException, ValueError) as e:
+                      error = e
+              raise error
 
           def espn_total(team):
               return next(i["summary"] for i in team["record"]["items"] if i.get("type") == "total")
@@ -106,54 +135,182 @@ jobs:
               return {"overall": espn_total(team), "conf": None,
                       "rank": rank if rank and 1 <= rank <= 25 else None}
 
+          def from_texags():
+              text = page_text(fetch("https://texags.com/aggie-basketball"))
+              m = re.search(r"\b(\d{1,2}-\d{1,2})\s*\(\s*(\d{1,2}-\d{1,2})\s+SEC\s*\)(?=.{0,80}?\(\s*AP\s*\))", text)
+              if not m:
+                  raise ValueError("record box not found")
+              record = {"overall": m[1], "conf": m[2]}
+              ap = re.search(r"\b(\d{1,2}|UR)\s*\(\s*AP\s*\)", text[m.end():m.end() + 100])
+              if ap:
+                  record["rank"] = None if ap[1] == "UR" else int(ap[1])
+              return record
+
           def get_record():
               found = {}
-              for name, source in [("12thman", from_12thman), ("espn", from_espn)]:
+              for source in (from_texags, from_espn, from_12thman):
                   try:
-                      found[name] = source()
+                      found[source.__name__] = source()
                   except Exception as e:
-                      warn(f"{name}: {e}")
+                      warn(f"record {source.__name__}: {e}")
               if not found:
-                  return "🏀 Men’s"
-              overall = next(iter(found.values()))["overall"]
-              conf = next((r["conf"] for r in found.values() if r.get("conf")), None)
-              rank = next((r.get("rank") for r in found.values() if r.get("rank")), None)
-              extras = ([f"{conf} SEC"] if conf else []) + ([f"No. {rank}"] if rank else [])
-              suffix = f" ({', '.join(extras)})" if extras else ""
+                  raise ValueError("all record sources failed")
+              votes = Counter(r["overall"] for r in found.values())
+              overall = votes.most_common(1)[0][0]
+              rank = next((found[n]["rank"] for n in ("from_texags", "from_espn")
+                           if "rank" in found.get(n, {})), None)
+              suffix = f" (No. {rank})" if rank else ""
               return f"🏀 Men’s {overall}{suffix}"
 
-          def get_next_game():
+          def upcoming(games):
+              now = dt.datetime.now(EASTERN)
+              future = [g for g in games
+                        if (g["start"] > now if g["timed"] else g["start"].date() >= now.date())]
+              if not future:
+                  raise ValueError("no upcoming game")
+              return min(future, key=lambda g: g["start"])
+
+          def valid_rank(value):
               try:
-                  data = espn_json(f"{ESPN_MBB}/{TEAM_ID}/schedule")
-                  for event in data.get("events", []):
-                      comp = event["competitions"][0]
-                      if comp.get("status", {}).get("type", {}).get("state") == "pre":
-                          them = next(c for c in comp["competitors"] if str(c["team"]["id"]) != TEAM_ID)
-                          opp = them["team"].get("location") or them["team"]["displayName"]
-                          try:
-                              opp_rec = espn_total(espn_json(f"{ESPN_MBB}/{them['team']['id']}")["team"])
-                              rec_str = f" ({opp_rec})"
-                          except Exception:
-                              rec_str = ""
-                          start = dt.datetime.fromisoformat(event["date"].replace("Z", "+00:00")).astimezone(EASTERN)
-                          day = start.strftime("%a")
-                          clock = start.strftime("%-I:%M %p ET") if start.hour else "time TBD"
-                          return f"Next: vs {opp}{rec_str} — {day} {clock}"
-              except Exception as e:
-                  warn(f"next game: {e}")
-              return "Next: TBD"
+                  number = int(value)
+              except (TypeError, ValueError):
+                  return None
+              return number if 1 <= number <= 25 else None
+
+          def split_rank(name):
+              m = re.match(r"(?:#|No\.\s*)?(\d{1,2})\s+(.+)", name)
+              return (m[2], valid_rank(m[1])) if m else (name, None)
+
+          def parse_clock(month, day, year, clock):
+              m = re.match(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m", clock or "", re.I)
+              hour, minute = 12, 0
+              if m:
+                  hour = int(m[1]) % 12 + (12 if m[3].lower() == "p" else 0)
+                  minute = int(m[2] or 0)
+              return dt.datetime(year, month, day, hour, minute, tzinfo=CENTRAL), bool(m)
+
+          def next_espn():
+              games = []
+              for event in espn_json(f"{ESPN_MBB}/{TEAM_ID}/schedule")["events"]:
+                  comp = event["competitions"][0]
+                  if comp.get("status", {}).get("type", {}).get("state") != "pre":
+                      continue
+                  us = next(c for c in comp["competitors"] if str(c["team"]["id"]) == TEAM_ID)
+                  them = next(c for c in comp["competitors"] if c is not us)
+                  start = dt.datetime.fromisoformat(event["date"].replace("Z", "+00:00"))
+                  games.append({
+                      "rank": valid_rank((them.get("curatedRank") or {}).get("current")),
+                      "opp": them["team"].get("location") or them["team"]["displayName"],
+                      "opp_id": them["team"]["id"],
+                      "at": "at" if us["homeAway"] == "away" and not comp.get("neutralSite") else "vs",
+                      "start": start.astimezone(EASTERN),
+                      "timed": comp.get("timeValid", event.get("timeValid", True)),
+                  })
+              return upcoming(games)
+
+          def next_12thman():
+              soup = BeautifulSoup(fetch("https://12thman.com/sports/mens-basketball/schedule/text"), "html.parser")
+              season = season_label()
+              if season not in soup.get_text(" "):
+                  raise ValueError(f"page is not the {season} schedule")
+              first_year = int(season[:4])
+              games = []
+              for row in soup.find_all("tr"):
+                  cells = [" ".join(c.get_text(" ").split()) for c in row.find_all(["td", "th"])]
+                  if len(cells) < 4:
+                      continue
+                  date = re.search(r"\b(Nov|Dec|Jan|Feb|Mar|Apr)[a-z]* (\d{1,2})\b", cells[0])
+                  if not date:
+                      continue
+                  month = dt.datetime.strptime(date[1], "%b").month
+                  start, timed = parse_clock(month, int(date[2]), first_year + (month < 7), cells[1])
+                  opp, rank = split_rank(cells[3].strip(" *"))
+                  games.append({"opp": opp, "rank": rank, "opp_id": None, "start": start,
+                                "timed": timed, "at": "at" if cells[2].lower() == "away" else "vs"})
+              return upcoming(games)
+
+          def next_texags():
+              soup = BeautifulSoup(fetch(TEXAGS), "html.parser")
+              strings = list(soup.stripped_strings)
+              today = dt.date.today()
+              games = []
+              for i, label in enumerate(strings[:-1]):
+                  when = re.fullmatch(r"(\d{1,2})/(\d{1,2}),\s*(.+)", strings[i + 1])
+                  if label != "MBB" or not when:
+                      continue
+                  teams, pending = [], None
+                  for x in strings[i + 2:i + 9]:
+                      if re.fullmatch(r"#?\d{1,2}", x):
+                          pending = valid_rank(x.lstrip("#"))
+                          continue
+                      name, rank = split_rank(x)
+                      teams.append((name, rank or pending))
+                      pending = None
+                  names = [name for name, _ in teams[:3]]
+                  if len(names) < 3 or "Texas A&M" not in names[:2]:
+                      continue
+                  away, home, venue = names
+                  month = int(when[1])
+                  year = today.year + (month < today.month - 6)
+                  start, timed = parse_clock(month, int(when[2]), year, when[3])
+                  is_road = away == "Texas A&M"
+                  games.append({"opp": home if is_road else away, "rank": teams[1 if is_road else 0][1],
+                                "opp_id": None, "start": start, "timed": timed,
+                                "at": "at" if is_road and "Houston" not in venue else "vs"})
+              return upcoming(games)
+
+          def opponent_rank(game):
+              if game["rank"]:
+                  return game["rank"]
+              team_id = game["opp_id"]
+              if not team_id:
+                  teams = espn_json(f"{ESPN_MBB}?limit=500")["sports"][0]["leagues"][0]["teams"]
+                  wanted = game["opp"].lower()
+                  team_id = next(t["team"]["id"] for t in teams
+                                 if wanted in (t["team"].get("location", "").lower(),
+                                               t["team"].get("displayName", "").lower()))
+              return valid_rank(espn_json(f"{ESPN_MBB}/{team_id}")["team"].get("rank"))
+
+          def get_next_game():
+              for source in (next_espn, next_12thman, next_texags):
+                  try:
+                      game = source()
+                      break
+                  except Exception as e:
+                      warn(f"next game {source.__name__}: {e}")
+              else:
+                  raise ValueError("all next-game sources failed")
+              try:
+                  rank = opponent_rank(game)
+              except Exception:
+                  rank = None
+              ranked = f" (No. {rank})" if rank else ""
+              start = game["start"].astimezone(EASTERN) if game["timed"] else game["start"]
+              day = f"{start:%a}"
+              if (start.date() - dt.datetime.now(EASTERN).date()).days > 6:
+                  day += f" {start.month}/{start.day}"
+              if game["timed"]:
+                  clock = f"{start.hour % 12 or 12}:{start:%M %p} ET"
+              else:
+                  clock = "time TBD"
+              return f"Next: {game['at']} {game['opp']}{ranked} — {day} {clock}"
 
           def inject(page, tag, element_id, text, href=None):
-              pattern = re.compile(rf"""(<{tag}\b[^>]*\sid=["']{element_id}["'][^>]*>)(.*?)(</{tag}>)""", re.S | re.I)
+              pattern = re.compile(
+                  rf"""(<{tag}\b[^>]*\sid=["']{element_id}["'][^>]*>)(.*?)(</{tag}>)""", re.S | re.I)
+
               def repl(m):
                   opening = m[1]
                   if href:
                       safe = html.escape(href, quote=True)
-                      opening = re.sub(r"""(\shref=)(["']).*?\2""", lambda h: f'{h[1]}"{safe}"', opening) or f'{opening[:-1]} href="{safe}">'
-                  return opening + html.escape(text) + m[3]
+                      opening, n = re.subn(r"""(\shref=)(["']).*?\2""", lambda h: f'{h[1]}"{safe}"', opening)
+                      if not n:
+                          opening = f'{opening[:-1]} href="{safe}">'
+                  return opening + html.escape(text, quote=False) + m[3]
+
               page, count = pattern.subn(repl, page)
               if count != 1:
-                  raise SystemExit(f"missing {element_id}")
+                  raise SystemExit(f"expected one {tag} id={element_id}")
               return page
 
           path = "index.html"
@@ -163,25 +320,24 @@ jobs:
               result["headline"], link = get_headline()
           except Exception as e:
               warn(f"headline: {e}")
-          try:
-              result["left"] = get_record()
-          except Exception as e:
-              warn(f"record: {e}")
-          try:
-              result["right"] = get_next_game()
-          except Exception as e:
-              warn(f"next: {e}")
+          for key, getter in (("left", get_record), ("right", get_next_game)):
+              try:
+                  result[key] = getter()
+              except Exception as e:
+                  warn(str(e))
+          if not result["right"]:
+              result["right"] = "Next: TBD"
 
           with open(path, encoding="utf-8") as f:
               page = f.read()
           if result["headline"]:
               page = inject(page, "a", "headline-anchor", result["headline"], href=link)
-          if result["left"]:
-              page = inject(page, "div", "record-left", result["left"])
-          if result["right"]:
-              page = inject(page, "div", "record-right", result["right"])
+          for key, element_id in (("left", "record-left"), ("right", "record-right")):
+              if result[key]:
+                  page = inject(page, "div", element_id, result[key])
           with open(path, "w", encoding="utf-8") as f:
               f.write(page)
+
           print(json.dumps(result, ensure_ascii=False))
           PY
 
