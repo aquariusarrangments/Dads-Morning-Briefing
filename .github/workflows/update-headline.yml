@@ -15,7 +15,7 @@ jobs:
       - name: Install dependencies
         run: pip install requests beautifulsoup4
 
-      - name: Update page with headline and records
+      - name: Update page with headline and next game
         run: |
           python3 << 'PY'
           import datetime as dt
@@ -37,10 +37,6 @@ jobs:
           }
           TEXAGS = "https://texags.com/"
           NOT_STORIES = {"22806", "29227"}
-          SPORTS = {
-              "left": {"label": "Men’s", "12th": "mens", "espn": "mens", "texags": "aggie-basketball"},
-              "right": {"label": "Women’s", "12th": "womens", "espn": "womens", "texags": "aggie-womens-basketball"},
-          }
 
           def warn(message):
               print(f"::warning::{message}", file=sys.stderr)
@@ -72,7 +68,7 @@ jobs:
                   if (parts.netloc.removeprefix("www.") == "texags.com" and m
                           and m[1] not in NOT_STORIES and len(m[2].split("-")) >= 3):
                       return url, " ".join(a.get_text(" ").split())
-              raise ValueError("no story link found on TexAgs home page")
+              raise ValueError("no story link found")
 
           def get_headline():
               url, link_text = find_lead(fetch(TEXAGS))
@@ -81,93 +77,56 @@ jobs:
                   soup = BeautifulSoup(fetch(url), "html.parser")
                   meta = soup.find("meta", property="og:title")
                   title = meta.get("content", "") if meta else ""
-              except requests.RequestException as e:
-                  warn(f"article fetch failed, using link text: {e}")
+              except requests.RequestException:
+                  pass
               if not title:
                   dup = re.fullmatch(r"(.+?) [A-Za-z' ]+?(?: \d+m)? \1", link_text)
                   title = dup[1] if dup else link_text
               title = re.sub(r"\s*[|\-–]\s*TexAgs\s*$", "", title).strip()
               if len(title) < 12 or "advertise" in title.lower():
-                  raise ValueError(f"implausible headline: {title!r}")
+                  raise ValueError("implausible headline")
               return title, url
 
-          def season_label():
-              today = dt.date.today()
-              start = today.year if today.month >= 10 else today.year - 1
-              return f"{start}-{(start + 1) % 100:02d}"
+          def get_next_game():
+              # Try 12thman.com men's basketball schedule
+              try:
+                  text = page_text(fetch("https://12thman.com/sports/mens-basketball/schedule"))
+                  # Look for next upcoming game pattern
+                  m = re.search(r'(vs|@)\s+([A-Za-z\s&]+?)\s+(\d{1,2}/\d{1,2}|\w+ \d{1,2})[^\n]{0,40}?(\d{1,2}:\d{2}\s*[ap]m)?', text, re.I)
+                  if m:
+                      opp = m.group(2).strip()
+                      when = m.group(3)
+                      time_str = m.group(4) or ""
+                      return f"Next: {m.group(1)} {opp} {when} {time_str}".strip()
+              except Exception as e:
+                  warn(f"12thman schedule: {e}")
 
-          def from_12thman(sport):
-              season = season_label()
-              url = f"https://12thman.com/sports/{sport['12th']}-basketball/schedule/season/{season}"
-              text = page_text(fetch(url))
-              overall = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", text)
-              if season not in text or not overall:
-                  raise ValueError("record or season not found")
-              conf = re.search(r"\bConference:?\s+(\d{1,2}-\d{1,2})\b", text)
-              return {"overall": overall[1], "conf": conf[1] if conf else None}
+              # Fallback: ESPN API
+              try:
+                  data = json.loads(fetch("https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/teams/245/schedule"))
+                  events = data.get("events", [])
+                  for ev in events:
+                      if ev.get("competitions"):
+                          comp = ev["competitions"][0]
+                          if comp.get("status", {}).get("type", {}).get("state") == "pre":
+                              opp = next((c["team"]["displayName"] for c in comp["competitors"] if c["team"]["id"] != "245"), "TBD")
+                              date = ev.get("date", "")
+                              return f"Next: vs {opp}"
+              except Exception as e:
+                  warn(f"ESPN schedule: {e}")
 
-          def from_espn(sport):
-              path = f"/apis/site/v2/sports/basketball/{sport['espn']}-college-basketball/teams/245"
-              for host in ("site.api.espn.com", "site.web.api.espn.com"):
-                  try:
-                      team = json.loads(fetch(f"https://{host}{path}", tries=2))["team"]
-                      break
-                  except (requests.RequestException, ValueError, KeyError) as e:
-                      error = e
-              else:
-                  raise error
-              total = next(i for i in team["record"]["items"] if i.get("type") == "total")
-              rank = team.get("rank")
-              return {"overall": total["summary"], "conf": None,
-                      "rank": rank if rank and 1 <= rank <= 25 else None}
+              return "Next game TBD"
 
-          def from_texags(sport):
-              text = page_text(fetch(f"https://texags.com/{sport['texags']}"))
-              m = re.search(r"\b(\d{1,2}-\d{1,2})\s*\(\s*(\d{1,2}-\d{1,2})\s+SEC\s*\)(?=.{0,80}?\(\s*AP\s*\))", text)
-              if not m:
-                  raise ValueError("record box not found")
-              record = {"overall": m[1], "conf": m[2]}
-              ap = re.search(r"\b(\d{1,2}|UR)\s*\(\s*AP\s*\)", text[m.end():m.end() + 100])
-              if ap:
-                  record["rank"] = None if ap[1] == "UR" else int(ap[1])
-              return record
-
-          def from_texags_schedule(sport):
-              text = page_text(fetch(f"https://texags.com/{sport['texags']}/schedule"))
-              m = re.search(r"\b(\d{1,2}-\d{1,2})\s*\(\s*(\d{1,2}-\d{1,2})\s+SEC\s*\)", text)
-              if not m:
-                  raise ValueError("record not found")
-              return {"overall": m[1], "conf": m[2]}
-
-          def get_record(sport):
-              found = {}
-              for source in (from_12thman, from_espn, from_texags, from_texags_schedule):
-                  if source is from_texags_schedule and any(r.get("conf") for r in found.values()):
-                      continue
-                  name = source.__name__
-                  try:
-                      found[name] = source(sport)
-                      print(f"{sport['label']} {name}: {found[name]}", file=sys.stderr)
-                  except Exception as e:
-                      warn(f"{sport['label']} {name}: {e}")
-              if not found:
-                  raise ValueError(f"all sources failed for {sport['label']} record")
-
-              overall = next(iter(found.values()))["overall"]
-              conf = next((r["conf"] for r in found.values()
-                           if r.get("conf") and r["overall"] == overall), None)
-              rank = next((found[n]["rank"] for n in ("from_texags", "from_espn")
-                           if "rank" in found.get(n, {})), None)
-
-              extras = []
-              if conf:
-                  extras.append(f"{conf} SEC")
-              else:
-                  warn(f"{sport['label']}: no conference record found")
-              if rank:
-                  extras.append(f"No. {rank}")
-              suffix = f" ({', '.join(extras)})" if extras else ""
-              return f"🏀 {sport['label']} {overall}{suffix}"
+          def get_mens_record():
+              # Reuse simplified record logic
+              try:
+                  text = page_text(fetch("https://12thman.com/sports/mens-basketball"))
+                  m = re.search(r'(\d{1,2}-\d{1,2})', text)
+                  if m:
+                      return f"🏀 Men’s {m.group(1)}"
+              except Exception:
+                  pass
+              return "🏀 Men’s"
 
           def inject(page, tag, element_id, text, href=None):
               pattern = re.compile(
@@ -184,9 +143,10 @@ jobs:
 
               page, count = pattern.subn(repl, page)
               if count != 1:
-                  raise SystemExit(f"::error::expected one <{tag} id={element_id}>, found {count}")
+                  raise SystemExit(f"expected one {tag} id={element_id}")
               return page
 
+          # Main
           path = "index.html"
           result = {"headline": None, "left": None, "right": None}
           link = None
@@ -194,20 +154,24 @@ jobs:
               result["headline"], link = get_headline()
           except Exception as e:
               warn(f"headline: {e}")
-          for key, sport in SPORTS.items():
-              try:
-                  result[key] = get_record(sport)
-              except Exception as e:
-                  warn(str(e))
+          try:
+              result["left"] = get_mens_record()
+          except Exception as e:
+              warn(f"record: {e}")
+          try:
+              result["right"] = get_next_game()
+          except Exception as e:
+              warn(f"next game: {e}")
 
-          with open(path, encoding="utf-8", newline="") as f:
+          with open(path, encoding="utf-8") as f:
               page = f.read()
           if result["headline"]:
               page = inject(page, "a", "headline-anchor", result["headline"], href=link)
-          for key, element_id in (("left", "record-left"), ("right", "record-right")):
-              if result[key]:
-                  page = inject(page, "div", element_id, result[key])
-          with open(path, "w", encoding="utf-8", newline="") as f:
+          if result["left"]:
+              page = inject(page, "div", "record-left", result["left"])
+          if result["right"]:
+              page = inject(page, "div", "record-right", result["right"])
+          with open(path, "w", encoding="utf-8") as f:
               f.write(page)
 
           print(json.dumps(result, ensure_ascii=False))
