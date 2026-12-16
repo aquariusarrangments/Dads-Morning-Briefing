@@ -19,61 +19,66 @@ jobs:
           import urllib.request, re, html, json
 
           def get(url):
-              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+              req = urllib.request.Request(url, headers={
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+              })
               with urllib.request.urlopen(req, timeout=20) as resp:
                   return resp.read().decode("utf-8", errors="ignore")
 
-          # Headline from texags - look for the first real story link
+          # Headline - look for the first prominent story on texags
           try:
               content = get("https://texags.com/")
-              # Prefer links to actual stories
-              m = re.search(r'<a[^>]+href="/s/\d+[^"]*"[^>]*>([^<]{20,180})</a>', content)
-              if not m:
-                  m = re.search(r'<h[12][^>]*>([^<]{15,180})</h[12]>', content)
-              headline = html.unescape(m.group(1).strip()) if m else "Today’s Top Story"
-              if len(headline) < 10 or "advertise" in headline.lower():
+              # Prefer the lead story near the top
+              m = re.search(r'<a[^>]+href="(/s/\d+[^"]*)"[^>]*>\s*([^<]{25,160})\s*</a>', content)
+              if m:
+                  headline = html.unescape(m.group(2).strip())
+              else:
+                  m = re.search(r'<h[12][^>]*>\s*([^<]{20,160})\s*</h[12]>', content)
+                  headline = html.unescape(m.group(1).strip()) if m else "Today’s Top Story"
+              if len(headline) < 15 or any(x in headline.lower() for x in ["advertise", "subscribe", "login"]):
                   headline = "Today’s Top Story"
           except Exception:
               headline = "Today’s Top Story"
 
-          # Records - ESPN team pages
+          # Records from ESPN - more specific patterns
           left = ""
           right = ""
+
+          def extract_record(page, label):
+              # Look for overall record first
+              rec = re.search(r'Overall[^0-9]*(\d{1,2}-\d{1,2})', page, re.I)
+              if not rec:
+                  rec = re.search(r'Record[^0-9]*(\d{1,2}-\d{1,2})', page, re.I)
+              if not rec:
+                  rec = re.search(r'(\d{1,2}-\d{1,2})\s*Overall', page, re.I)
+              if not rec:
+                  return ""
+              overall = rec.group(1)
+              # Conference
+              conf = re.search(r'(\d{1,2}-\d{1,2})\s*(?:in\s*)?SEC', page, re.I)
+              # Ranking
+              rank = re.search(r'(?:Ranked|Ranking|#|No\.)\s*(\d{1,2})', page, re.I)
+              extra = ""
+              if conf:
+                  extra = f" ({conf.group(1)} SEC)"
+              elif rank:
+                  extra = f" (#{rank.group(1)})"
+              return f"🏀 {label} {overall}{extra}"
+
           try:
               mbb = get("https://www.espn.com/mens-college-basketball/team/_/id/245/texas-am-aggies")
-              # Look for record patterns
-              rec_m = re.search(r'(\d{1,2}-\d{1,2})', mbb)
-              conf_m = re.search(r'(\d{1,2}-\d{1,2})\s*(?:in\s*)?SEC', mbb, re.I)
-              rank_m = re.search(r'(?:#|No\.\s*)(\d{1,2})', mbb)
-              if rec_m:
-                  rec = rec_m.group(1)
-                  extra = ""
-                  if conf_m:
-                      extra = f" ({conf_m.group(1)} SEC)"
-                  elif rank_m:
-                      extra = f" (#{rank_m.group(1)})"
-                  left = f"🏀 Men’s {rec}{extra}"
+              left = extract_record(mbb, "Men’s")
           except Exception:
               pass
 
           try:
               wbb = get("https://www.espn.com/womens-college-basketball/team/_/id/245/texas-am-aggies")
-              rec_m = re.search(r'(\d{1,2}-\d{1,2})', wbb)
-              conf_m = re.search(r'(\d{1,2}-\d{1,2})\s*(?:in\s*)?SEC', wbb, re.I)
-              rank_m = re.search(r'(?:#|No\.\s*)(\d{1,2})', wbb)
-              if rec_m:
-                  rec = rec_m.group(1)
-                  extra = ""
-                  if conf_m:
-                      extra = f" ({conf_m.group(1)} SEC)"
-                  elif rank_m:
-                      extra = f" (#{rank_m.group(1)})"
-                  right = f"🏀 Women’s {rec}{extra}"
+              right = extract_record(wbb, "Women’s")
           except Exception:
               pass
 
           result = {"headline": headline, "left": left, "right": right}
-          print(json.dumps(result))
+          print(json.dumps(result, ensure_ascii=False))
           with open("/tmp/scrape.json", "w") as f:
               json.dump(result, f)
           PY
@@ -86,24 +91,23 @@ jobs:
           html = pathlib.Path("index.html").read_text(encoding="utf-8")
           html = re.sub(
               r'(<a[^>]*id="headline-anchor"[^>]*>)[^<]*(</a>)',
-              r'\1' + data["headline"] + r'\2',
+              lambda m: m.group(1) + data["headline"] + m.group(2),
               html, count=1
           )
           html = re.sub(
               r'(<div class="record-left" id="record-left">)[^<]*(</div>)',
-              r'\1' + data["left"] + r'\2',
+              lambda m: m.group(1) + data["left"] + m.group(2),
               html, count=1
           )
           html = re.sub(
               r'(<div class="record-right" id="record-right">)[^<]*(</div>)',
-              r'\1' + data["right"] + r'\2',
+              lambda m: m.group(1) + data["right"] + m.group(2),
               html, count=1
           )
           pathlib.Path("index.html").write_text(html, encoding="utf-8")
-          print("Updated successfully")
           print("Headline:", data["headline"])
-          print("Left:", data["left"])
-          print("Right:", data["right"])
+          print("Left:", data["left"] or "(none)")
+          print("Right:", data["right"] or "(none)")
           PY
 
       - name: Deploy to original drop
