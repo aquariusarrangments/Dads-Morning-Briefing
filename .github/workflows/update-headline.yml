@@ -12,97 +12,189 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Scrape headline and records
-        id: scrape
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4
+
+      - name: Update page with headline and records
         run: |
-          python3 - << 'PY'
-          import urllib.request, re, html, json
+          python3 << 'PY'
+          # Paste Claude's script here (the full script the user provided)
+          import datetime as dt
+          import html
+          import json
+          import re
+          import sys
+          import time
+          from urllib.parse import urljoin, urlsplit
 
-          def get(url):
-              req = urllib.request.Request(url, headers={
-                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-              })
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  return resp.read().decode("utf-8", errors="ignore")
+          import requests
+          from bs4 import BeautifulSoup
 
-          # Headline from texags
-          try:
-              content = get("https://texags.com/")
-              m = re.search(r'Sit-down with Texas A&M Interim AD Dr\. John Thornton|Sit-down with Texas A&M Interim AD Dr\. John Thornton', content)
-              if m:
-                  headline = "Sit-down with Texas A&M Interim AD Dr. John Thornton"
-              else:
-                  m = re.search(r'<a[^>]+href="/s/\d+[^"]*"[^>]*>\s*([^<]{20,160})\s*</a>', content)
-                  headline = html.unescape(m.group(1).strip()) if m else "Today’s Top Story"
-              if len(headline) < 15:
-                  headline = "Today’s Top Story"
-          except Exception:
-              headline = "Today’s Top Story"
+          HEADERS = {
+              "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                             "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
+              "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+              "Accept-Language": "en-US,en;q=0.9",
+          }
+          TEXAGS = "https://texags.com/"
+          NOT_STORIES = {"22806", "29227"}
+          SPORTS = {
+              "left": {"label": "Men’s", "12th": "mens", "espn": "mens", "texags": "aggie-basketball"},
+              "right": {"label": "Women’s", "12th": "womens", "espn": "womens", "texags": "aggie-womens-basketball"},
+          }
 
-          # Records from 12thman.com recent articles / pages
-          left = ""
-          right = ""
-          try:
-              # Men's - look in recent news or schedule pages
-              mbb = get("https://12thman.com/sports/mens-basketball")
-              # Also try a recent news search pattern
-              rec = re.search(r'Texas A&M\s*\((\d{1,2}-\d{1,2})\)', mbb)
-              if not rec:
-                  rec = re.search(r'\((\d{1,2}-\d{1,2})\)', mbb)
-              if rec:
-                  left = f"🏀 Men’s {rec.group(1)}"
-          except Exception:
-              pass
+          def warn(message):
+              print(f"::warning::{message}", file=sys.stderr)
 
-          try:
-              wbb = get("https://12thman.com/sports/womens-basketball")
-              rec = re.search(r'Texas A&M\s*\((\d{1,2}-\d{1,2})\)', wbb)
-              if not rec:
-                  rec = re.search(r'\((\d{1,2}-\d{1,2})\)', wbb)
-              if rec:
-                  right = f"🏀 Women’s {rec.group(1)}"
-          except Exception:
-              pass
+          def fetch(url, tries=3):
+              for attempt in range(1, tries + 1):
+                  try:
+                      r = requests.get(url, headers=HEADERS, timeout=20)
+                      r.raise_for_status()
+                      r.encoding = "utf-8"
+                      return r.text
+                  except requests.RequestException:
+                      if attempt == tries:
+                          raise
+                      time.sleep(2 * attempt)
 
-          # Fallback: scrape recent news pages that mention the record
-          if not left:
+          def page_text(markup):
+              soup = BeautifulSoup(markup, "html.parser")
+              for tag in soup(["script", "style"]):
+                  tag.decompose()
+              return " ".join(soup.get_text(" ").split())
+
+          def find_lead(markup):
+              soup = BeautifulSoup(markup, "html.parser")
+              for a in soup.find_all("a", href=True):
+                  url = urljoin(TEXAGS, a["href"])
+                  parts = urlsplit(url)
+                  m = re.fullmatch(r"/s/(\d+)/([a-z0-9-]+)/?", parts.path)
+                  if (parts.netloc.removeprefix("www.") == "texags.com" and m
+                          and m[1] not in NOT_STORIES and len(m[2].split("-")) >= 3):
+                      return url, " ".join(a.get_text(" ").split())
+              raise ValueError("no story link found on TexAgs home page")
+
+          def get_headline():
+              url, link_text = find_lead(fetch(TEXAGS))
+              title = ""
               try:
-                  news = get("https://12thman.com/sports/mens-basketball/news")
-                  rec = re.search(r'Texas A&M\s*\((\d{1,2}-\d{1,2})\)', news)
-                  if rec:
-                      left = f"🏀 Men’s {rec.group(1)}"
-              except Exception:
-                  pass
+                  soup = BeautifulSoup(fetch(url), "html.parser")
+                  meta = soup.find("meta", property="og:title")
+                  title = meta.get("content", "") if meta else ""
+              except requests.RequestException as e:
+                  warn(f"article fetch failed, using link text: {e}")
+              if not title:
+                  dup = re.fullmatch(r"(.+?) [A-Za-z' ]+?(?: \d+m)? \1", link_text)
+                  title = dup[1] if dup else link_text
+              title = re.sub(r"\s*[|\-–]\s*TexAgs\s*$", "", title).strip()
+              if len(title) < 12 or "advertise" in title.lower():
+                  raise ValueError(f"implausible headline: {title!r}")
+              return title, url
 
-          result = {"headline": headline, "left": left, "right": right}
+          def season_label():
+              today = dt.date.today()
+              start = today.year if today.month >= 10 else today.year - 1
+              return f"{start}-{(start + 1) % 100:02d}"
+
+          def from_12thman(sport):
+              season = season_label()
+              url = f"https://12thman.com/sports/{sport['12th']}-basketball/schedule/season/{season}"
+              text = page_text(fetch(url))
+              overall = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", text)
+              if season not in text or not overall:
+                  raise ValueError("record or season not found")
+              conf = re.search(r"\bConference:?\s+(\d{1,2}-\d{1,2})\b", text)
+              return {"overall": overall[1], "conf": conf[1] if conf else None}
+
+          def from_espn(sport):
+              path = f"/apis/site/v2/sports/basketball/{sport['espn']}-college-basketball/teams/245"
+              for host in ("site.api.espn.com", "site.web.api.espn.com"):
+                  try:
+                      team = json.loads(fetch(f"https://{host}{path}", tries=2))["team"]
+                      break
+                  except (requests.RequestException, ValueError, KeyError) as e:
+                      error = e
+              else:
+                  raise error
+              total = next(i for i in team["record"]["items"] if i.get("type") == "total")
+              rank = team.get("rank")
+              return {"overall": total["summary"], "conf": None,
+                      "rank": rank if rank and 1 <= rank <= 25 else None}
+
+          def from_texags(sport):
+              text = page_text(fetch(f"https://texags.com/{sport['texags']}/schedule"))
+              m = re.search(r"\b(\d{1,2}-\d{1,2}) \((\d{1,2}-\d{1,2}) SEC\)", text)
+              if not m:
+                  raise ValueError("record not found")
+              return {"overall": m[1], "conf": m[2]}
+
+          def get_record(sport):
+              record = None
+              for source in (from_12thman, from_espn, from_texags):
+                  try:
+                      record = source(sport)
+                      break
+                  except Exception as e:
+                      warn(f"{sport['label']} {source.__name__}: {e}")
+              if record is None:
+                  raise ValueError(f"all sources failed for {sport['label']} record")
+              if "rank" not in record:
+                  try:
+                      record["rank"] = from_espn(sport)["rank"]
+                  except Exception as e:
+                      warn(f"{sport['label']} ranking unavailable: {e}")
+              extras = []
+              if record.get("conf") and record["conf"] != "0-0":
+                  extras.append(f"{record['conf']} SEC")
+              if record.get("rank"):
+                  extras.append(f"No. {record['rank']}")
+              suffix = f" ({', '.join(extras)})" if extras else ""
+              return f"🏀 {sport['label']} {record['overall']}{suffix}"
+
+          def inject(page, tag, element_id, text, href=None):
+              pattern = re.compile(
+                  rf"""(<{tag}\b[^>]*\sid=["']{element_id}["'][^>]*>)(.*?)(</{tag}>)""", re.S | re.I)
+
+              def repl(m):
+                  opening = m[1]
+                  if href:
+                      safe = html.escape(href, quote=True)
+                      opening, n = re.subn(r"""(\shref=)(["']).*?\2""", lambda h: f'{h[1]}"{safe}"', opening)
+                      if not n:
+                          opening = f'{opening[:-1]} href="{safe}">'
+                  return opening + html.escape(text, quote=False) + m[3]
+
+              page, count = pattern.subn(repl, page)
+              if count != 1:
+                  raise SystemExit(f"::error::expected one <{tag} id={element_id}>, found {count}")
+              return page
+
+          # Main logic
+          path = "index.html"
+          result = {"headline": None, "left": None, "right": None}
+          link = None
+          try:
+              result["headline"], link = get_headline()
+          except Exception as e:
+              warn(f"headline: {e}")
+          for key, sport in SPORTS.items():
+              try:
+                  result[key] = get_record(sport)
+              except Exception as e:
+                  warn(str(e))
+
+          with open(path, encoding="utf-8", newline="") as f:
+              page = f.read()
+          if result["headline"]:
+              page = inject(page, "a", "headline-anchor", result["headline"], href=link)
+          for key, element_id in (("left", "record-left"), ("right", "record-right")):
+              if result[key]:
+                  page = inject(page, "div", element_id, result[key])
+          with open(path, "w", encoding="utf-8", newline="") as f:
+              f.write(page)
+
           print(json.dumps(result, ensure_ascii=False))
-          with open("/tmp/scrape.json", "w") as f:
-              json.dump(result, f)
-          PY
-
-      - name: Update HTML
-        run: |
-          python3 - << 'PY'
-          import pathlib, re, json
-          data = json.load(open("/tmp/scrape.json"))
-          html = pathlib.Path("index.html").read_text(encoding="utf-8")
-          html = re.sub(
-              r'(<a[^>]*id="headline-anchor"[^>]*>)[^<]*(</a>)',
-              lambda m: m.group(1) + data["headline"] + m.group(2),
-              html, count=1
-          )
-          html = re.sub(
-              r'(<div class="record-left" id="record-left">)[^<]*(</div>)',
-              lambda m: m.group(1) + data["left"] + m.group(2),
-              html, count=1
-          )
-          html = re.sub(
-              r'(<div class="record-right" id="record-right">)[^<]*(</div>)',
-              lambda m: m.group(1) + data["right"] + m.group(2),
-              html, count=1
-          )
-          pathlib.Path("index.html").write_text(html, encoding="utf-8")
-          print("Applied:", data)
           PY
 
       - name: Deploy to original drop
