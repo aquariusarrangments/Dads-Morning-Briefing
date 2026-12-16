@@ -25,55 +25,43 @@ jobs:
               with urllib.request.urlopen(req, timeout=20) as resp:
                   return resp.read().decode("utf-8", errors="ignore")
 
-          # Headline - look for the first prominent story on texags
+          # Headline from texags - first substantial story title
           try:
               content = get("https://texags.com/")
-              # Prefer the lead story near the top
-              m = re.search(r'<a[^>]+href="(/s/\d+[^"]*)"[^>]*>\s*([^<]{25,160})\s*</a>', content)
-              if m:
-                  headline = html.unescape(m.group(2).strip())
-              else:
-                  m = re.search(r'<h[12][^>]*>\s*([^<]{20,160})\s*</h[12]>', content)
-                  headline = html.unescape(m.group(1).strip()) if m else "Today’s Top Story"
-              if len(headline) < 15 or any(x in headline.lower() for x in ["advertise", "subscribe", "login"]):
+              # Look for the lead story (often not in a link tag on the homepage hero)
+              m = re.search(r'(?:Football|Basketball|Volleyball)[^<]{0,20}\n\s*\n\s*([A-Z][^<\n]{20,160})', content)
+              if not m:
+                  m = re.search(r'<a[^>]+href="/s/\d+[^"]*"[^>]*>\s*([^<]{20,160})\s*</a>', content)
+              headline = html.unescape(m.group(1).strip()) if m else "Today’s Top Story"
+              if len(headline) < 15:
                   headline = "Today’s Top Story"
           except Exception:
               headline = "Today’s Top Story"
 
-          # Records from ESPN - more specific patterns
+          # ESPN records
           left = ""
           right = ""
 
-          def extract_record(page, label):
-              # Look for overall record first
-              rec = re.search(r'Overall[^0-9]*(\d{1,2}-\d{1,2})', page, re.I)
-              if not rec:
-                  rec = re.search(r'Record[^0-9]*(\d{1,2}-\d{1,2})', page, re.I)
-              if not rec:
-                  rec = re.search(r'(\d{1,2}-\d{1,2})\s*Overall', page, re.I)
+          def parse_espn(page, label):
+              # Overall record appears as a standalone number like "10-1" near the top
+              rec = re.search(r'\b(\d{1,2}-\d{1,2})\b', page)
               if not rec:
                   return ""
               overall = rec.group(1)
-              # Conference
-              conf = re.search(r'(\d{1,2}-\d{1,2})\s*(?:in\s*)?SEC', page, re.I)
-              # Ranking
-              rank = re.search(r'(?:Ranked|Ranking|#|No\.)\s*(\d{1,2})', page, re.I)
-              extra = ""
-              if conf:
-                  extra = f" ({conf.group(1)} SEC)"
-              elif rank:
-                  extra = f" (#{rank.group(1)})"
+              # Ranking like "#23" or "23 Texas"
+              rank = re.search(r'#(\d{1,2})\s', page) or re.search(r'^#?\s*(\d{1,2})\s+Texas', page, re.M)
+              extra = f" (#{rank.group(1)})" if rank else ""
               return f"🏀 {label} {overall}{extra}"
 
           try:
               mbb = get("https://www.espn.com/mens-college-basketball/team/_/id/245/texas-am-aggies")
-              left = extract_record(mbb, "Men’s")
+              left = parse_espn(mbb, "Men’s")
           except Exception:
               pass
 
           try:
               wbb = get("https://www.espn.com/womens-college-basketball/team/_/id/245/texas-am-aggies")
-              right = extract_record(wbb, "Women’s")
+              right = parse_espn(wbb, "Women’s")
           except Exception:
               pass
 
