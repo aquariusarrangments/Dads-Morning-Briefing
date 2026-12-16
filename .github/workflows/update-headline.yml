@@ -16,15 +16,12 @@ jobs:
       - name: Scrape top headline from texags.com
         id: scrape
         run: |
-          # Use python for more reliable scraping
           HEADLINE=$(python3 - << 'PY'
           import urllib.request, re, html
           try:
               req = urllib.request.Request("https://texags.com/", headers={"User-Agent": "Mozilla/5.0"})
               with urllib.request.urlopen(req, timeout=15) as resp:
                   content = resp.read().decode("utf-8", errors="ignore")
-              # Look for the first substantial heading-like text near the top
-              # Try common patterns for the lead story
               patterns = [
                   r'<h1[^>]*>([^<]{10,200})</h1>',
                   r'<h2[^>]*>([^<]{10,200})</h2>',
@@ -41,7 +38,7 @@ jobs:
               if not headline or len(headline) < 10:
                   headline = "Today’s Top Story"
               print(headline)
-          except Exception as e:
+          except Exception:
               print("Today’s Top Story")
           PY
           )
@@ -51,13 +48,10 @@ jobs:
       - name: Update HTML with headline
         run: |
           HEADLINE="${{ steps.scrape.outputs.headline }}"
-          # Use python for safe replacement
           python3 - << PY
-          import pathlib
+          import pathlib, re
           html = pathlib.Path("index.html").read_text(encoding="utf-8")
           headline = """$HEADLINE"""
-          # Replace the placeholder or any existing headline anchor text
-          import re
           html = re.sub(
               r'(<a[^>]*id="headline-anchor"[^>]*>)[^<]*(</a>)',
               r'\1' + headline + r'\2',
@@ -68,11 +62,12 @@ jobs:
           print("Updated headline to:", headline)
           PY
 
-      - name: Deploy to ship.page (same link)
+      - name: Deploy to original drop (append by slug)
         run: |
-          curl -sS -X POST "https://ship.page/deploy?name=glory-brie-ahzlh" \
+          # Target the original drop slug directly
+          curl -sS -X POST "https://ship.page/deploy/glory-brie-ahzlh" \
             -H "Authorization: Bearer ${{ secrets.SHIP_API_KEY }}" \
             -H "Content-Type: text/html" \
             --data-binary @index.html
           echo ""
-          echo "Deploy complete"
+          echo "Deploy complete to original drop"
