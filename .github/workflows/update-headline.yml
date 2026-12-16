@@ -18,10 +18,10 @@ jobs:
       - name: Update page
         run: |
           python3 << 'PY'
-          # Full Claude script integrated here
           import datetime as dt
           import html
           import json
+          import os
           import re
           import sys
           import time
@@ -67,17 +67,21 @@ jobs:
 
           def find_lead(markup):
               soup = BeautifulSoup(markup, "html.parser")
+              stories = {}
               for a in soup.find_all("a", href=True):
                   url = urljoin(TEXAGS, a["href"])
                   parts = urlsplit(url)
                   m = re.fullmatch(r"/s/(\d+)/([a-z0-9-]+)/?", parts.path)
                   if (parts.netloc.removeprefix("www.") == "texags.com" and m
                           and m[1] not in NOT_STORIES and len(m[2].split("-")) >= 3):
-                      return url, " ".join(a.get_text(" ").split())
-              raise ValueError("no story link found")
+                      stories[url] = stories.get(url) or " ".join(a.get_text(" ").split())
+              if not stories:
+                  raise ValueError("no story link found")
+              return next(iter(stories.items()))
 
           def get_headline():
-              url, link_text = find_lead(fetch(TEXAGS))
+              home = fetch(TEXAGS)
+              url, link_text = find_lead(home)
               title = ""
               try:
                   soup = BeautifulSoup(fetch(url), "html.parser")
