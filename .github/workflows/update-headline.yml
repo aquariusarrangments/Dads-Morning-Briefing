@@ -4,7 +4,7 @@ on:
   schedule:
     # 8:00 AM Central Time (UTC-6) = 14:00 UTC
     - cron: '0 14 * * *'
-  workflow_dispatch:  # allows manual trigger
+  workflow_dispatch:
 
 jobs:
   update-headline:
@@ -16,30 +16,63 @@ jobs:
       - name: Scrape top headline from texags.com
         id: scrape
         run: |
-          HEADLINE=$(curl -sL https://texags.com/ | \
-            grep -oP '(?<=<h1[^>]*>)[^<]+' | head -1 | \
-            sed 's/&/\&/g; s/</</g; s/>/>/g; s/"/"/g; s/&#39;/'"'"'/g' | \
-            xargs)
-          if [ -z "$HEADLINE" ]; then
-            HEADLINE="Today’s Top Story"
-          fi
+          # Use python for more reliable scraping
+          HEADLINE=$(python3 - << 'PY'
+          import urllib.request, re, html
+          try:
+              req = urllib.request.Request("https://texags.com/", headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  content = resp.read().decode("utf-8", errors="ignore")
+              # Look for the first substantial heading-like text near the top
+              # Try common patterns for the lead story
+              patterns = [
+                  r'<h1[^>]*>([^<]{10,200})</h1>',
+                  r'<h2[^>]*>([^<]{10,200})</h2>',
+                  r'class="[^"]*title[^"]*"[^>]*>([^<]{10,200})<',
+                  r'<a[^>]+href="/s/[^"]+"[^>]*>([^<]{15,200})</a>',
+              ]
+              headline = None
+              for pat in patterns:
+                  m = re.search(pat, content, re.IGNORECASE)
+                  if m:
+                      headline = html.unescape(m.group(1).strip())
+                      if len(headline) > 10:
+                          break
+              if not headline or len(headline) < 10:
+                  headline = "Today’s Top Story"
+              print(headline)
+          except Exception as e:
+              print("Today’s Top Story")
+          PY
+          )
           echo "headline=$HEADLINE" >> $GITHUB_OUTPUT
           echo "Scraped headline: $HEADLINE"
 
       - name: Update HTML with headline
         run: |
           HEADLINE="${{ steps.scrape.outputs.headline }}"
-          # Escape for sed
-          ESCAPED=$(printf '%s\n' "$HEADLINE" | sed 's/[[\.*^$()+?{|]/\\&/g')
-          sed -i "s|Today’s Top Story|$ESCAPED|g" index.html
-          # Also handle the id-based version if present
-          sed -i "s|<a href=\"https://texags.com/\" target=\"_blank\" id=\"headline-anchor\">[^<]*</a>|<a href=\"https://texags.com/\" target=\"_blank\" id=\"headline-anchor\">$ESCAPED</a>|g" index.html
-          echo "Updated headline in index.html"
+          # Use python for safe replacement
+          python3 - << PY
+          import pathlib
+          html = pathlib.Path("index.html").read_text(encoding="utf-8")
+          headline = """$HEADLINE"""
+          # Replace the placeholder or any existing headline anchor text
+          import re
+          html = re.sub(
+              r'(<a[^>]*id="headline-anchor"[^>]*>)[^<]*(</a>)',
+              r'\1' + headline + r'\2',
+              html,
+              count=1
+          )
+          pathlib.Path("index.html").write_text(html, encoding="utf-8")
+          print("Updated headline to:", headline)
+          PY
 
       - name: Deploy to ship.page (same link)
         run: |
-          curl -X POST "https://ship.page/deploy?name=glory-brie-ahzlh" \
+          curl -sS -X POST "https://ship.page/deploy?name=glory-brie-ahzlh" \
             -H "Authorization: Bearer ${{ secrets.SHIP_API_KEY }}" \
             -H "Content-Type: text/html" \
             --data-binary @index.html
-          echo "Deployed to https://glory-brie-ahzlh.ship.place/"
+          echo ""
+          echo "Deploy complete"
