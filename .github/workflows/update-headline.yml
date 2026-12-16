@@ -1,0 +1,45 @@
+name: Update TexAgs Headline
+
+on:
+  schedule:
+    # 8:00 AM Central Time (UTC-6) = 14:00 UTC
+    - cron: '0 14 * * *'
+  workflow_dispatch:  # allows manual trigger
+
+jobs:
+  update-headline:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Scrape top headline from texags.com
+        id: scrape
+        run: |
+          HEADLINE=$(curl -sL https://texags.com/ | \
+            grep -oP '(?<=<h1[^>]*>)[^<]+' | head -1 | \
+            sed 's/&/\&/g; s/</</g; s/>/>/g; s/"/"/g; s/&#39;/'"'"'/g' | \
+            xargs)
+          if [ -z "$HEADLINE" ]; then
+            HEADLINE="Today’s Top Story"
+          fi
+          echo "headline=$HEADLINE" >> $GITHUB_OUTPUT
+          echo "Scraped headline: $HEADLINE"
+
+      - name: Update HTML with headline
+        run: |
+          HEADLINE="${{ steps.scrape.outputs.headline }}"
+          # Escape for sed
+          ESCAPED=$(printf '%s\n' "$HEADLINE" | sed 's/[[\.*^$()+?{|]/\\&/g')
+          sed -i "s|Today’s Top Story|$ESCAPED|g" index.html
+          # Also handle the id-based version if present
+          sed -i "s|<a href=\"https://texags.com/\" target=\"_blank\" id=\"headline-anchor\">[^<]*</a>|<a href=\"https://texags.com/\" target=\"_blank\" id=\"headline-anchor\">$ESCAPED</a>|g" index.html
+          echo "Updated headline in index.html"
+
+      - name: Deploy to ship.page (same link)
+        run: |
+          curl -X POST "https://ship.page/deploy?name=glory-brie-ahzlh" \
+            -H "Authorization: Bearer ${{ secrets.SHIP_API_KEY }}" \
+            -H "Content-Type: text/html" \
+            --data-binary @index.html
+          echo "Deployed to https://glory-brie-ahzlh.ship.place/"
