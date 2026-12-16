@@ -18,7 +18,6 @@ jobs:
       - name: Update page with headline and records
         run: |
           python3 << 'PY'
-          # Paste Claude's script here (the full script the user provided)
           import datetime as dt
           import html
           import json
@@ -123,34 +122,52 @@ jobs:
                       "rank": rank if rank and 1 <= rank <= 25 else None}
 
           def from_texags(sport):
+              text = page_text(fetch(f"https://texags.com/{sport['texags']}"))
+              m = re.search(r"\b(\d{1,2}-\d{1,2})\s*\(\s*(\d{1,2}-\d{1,2})\s+SEC\s*\)(?=.{0,80}?\(\s*AP\s*\))", text)
+              if not m:
+                  raise ValueError("record box not found")
+              record = {"overall": m[1], "conf": m[2]}
+              ap = re.search(r"\b(\d{1,2}|UR)\s*\(\s*AP\s*\)", text[m.end():m.end() + 100])
+              if ap:
+                  record["rank"] = None if ap[1] == "UR" else int(ap[1])
+              return record
+
+          def from_texags_schedule(sport):
               text = page_text(fetch(f"https://texags.com/{sport['texags']}/schedule"))
-              m = re.search(r"\b(\d{1,2}-\d{1,2}) \((\d{1,2}-\d{1,2}) SEC\)", text)
+              m = re.search(r"\b(\d{1,2}-\d{1,2})\s*\(\s*(\d{1,2}-\d{1,2})\s+SEC\s*\)", text)
               if not m:
                   raise ValueError("record not found")
               return {"overall": m[1], "conf": m[2]}
 
           def get_record(sport):
-              record = None
-              for source in (from_12thman, from_espn, from_texags):
+              found = {}
+              for source in (from_12thman, from_espn, from_texags, from_texags_schedule):
+                  if source is from_texags_schedule and any(r.get("conf") for r in found.values()):
+                      continue
+                  name = source.__name__
                   try:
-                      record = source(sport)
-                      break
+                      found[name] = source(sport)
+                      print(f"{sport['label']} {name}: {found[name]}", file=sys.stderr)
                   except Exception as e:
-                      warn(f"{sport['label']} {source.__name__}: {e}")
-              if record is None:
+                      warn(f"{sport['label']} {name}: {e}")
+              if not found:
                   raise ValueError(f"all sources failed for {sport['label']} record")
-              if "rank" not in record:
-                  try:
-                      record["rank"] = from_espn(sport)["rank"]
-                  except Exception as e:
-                      warn(f"{sport['label']} ranking unavailable: {e}")
+
+              overall = next(iter(found.values()))["overall"]
+              conf = next((r["conf"] for r in found.values()
+                           if r.get("conf") and r["overall"] == overall), None)
+              rank = next((found[n]["rank"] for n in ("from_texags", "from_espn")
+                           if "rank" in found.get(n, {})), None)
+
               extras = []
-              if record.get("conf") and record["conf"] != "0-0":
-                  extras.append(f"{record['conf']} SEC")
-              if record.get("rank"):
-                  extras.append(f"No. {record['rank']}")
+              if conf:
+                  extras.append(f"{conf} SEC")
+              else:
+                  warn(f"{sport['label']}: no conference record found")
+              if rank:
+                  extras.append(f"No. {rank}")
               suffix = f" ({', '.join(extras)})" if extras else ""
-              return f"🏀 {sport['label']} {record['overall']}{suffix}"
+              return f"🏀 {sport['label']} {overall}{suffix}"
 
           def inject(page, tag, element_id, text, href=None):
               pattern = re.compile(
@@ -170,7 +187,6 @@ jobs:
                   raise SystemExit(f"::error::expected one <{tag} id={element_id}>, found {count}")
               return page
 
-          # Main logic
           path = "index.html"
           result = {"headline": None, "left": None, "right": None}
           link = None
