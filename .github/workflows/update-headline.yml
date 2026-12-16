@@ -39,8 +39,8 @@ jobs:
               "Accept-Language": "en-US,en;q=0.9",
           }
           TEXAGS = "https://texags.com/"
-          PIN_URL = "https://texags.com/s/81874/sit-down-with-texas-am-interim-ad-dr-john-thornton"
-          PIN_UNTIL = dt.date(2026, 12, 16)
+          PIN_URL = ""
+          PIN_UNTIL = dt.date(2026, 12, 1)  # disabled
           NOT_STORIES = {"22806", "29227"}
           EASTERN, CENTRAL = ZoneInfo("America/New_York"), ZoneInfo("America/Chicago")
           TEAM_ID = "245"
