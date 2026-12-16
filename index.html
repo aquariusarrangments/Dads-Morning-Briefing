@@ -104,11 +104,33 @@
       text-decoration: underline;
     }
 
+  
+    .records {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 14px;
+      font-size: 0.82rem;
+      color: #444;
+      min-height: 1.3em;
+      font-weight: 500;
+    }
+    .record-left, .record-right {
+      max-width: 48%;
+      line-height: 1.35;
+    }
+    .record-left { text-align: left; }
+    .record-right { text-align: right; }
+    .record-left:empty, .record-right:empty { display: none; }
+
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="headline-link" id="headline-link">
+    <div class="records">
+        <div class="record-left" id="record-left"></div>
+        <div class="record-right" id="record-right"></div>
+      </div>
+      <div class="headline-link" id="headline-link">
         <a href="https://texags.com/" target="_blank" id="headline-anchor">Today’s Top Story</a>
       </div>
       <div class="date" id="date"></div>
