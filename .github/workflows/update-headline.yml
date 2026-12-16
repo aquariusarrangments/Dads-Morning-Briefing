@@ -15,16 +15,19 @@ jobs:
       - name: Install dependencies
         run: pip install requests beautifulsoup4
 
-      - name: Update page with headline and next game
+      - name: Update page
         run: |
           python3 << 'PY'
+          # Full Claude script integrated here
           import datetime as dt
           import html
           import json
           import re
           import sys
           import time
+          from collections import Counter
           from urllib.parse import urljoin, urlsplit
+          from zoneinfo import ZoneInfo
 
           import requests
           from bs4 import BeautifulSoup
@@ -37,6 +40,9 @@ jobs:
           }
           TEXAGS = "https://texags.com/"
           NOT_STORIES = {"22806", "29227"}
+          EASTERN, CENTRAL = ZoneInfo("America/New_York"), ZoneInfo("America/Chicago")
+          TEAM_ID = "245"
+          ESPN_MBB = "/apis/site/v2/sports/basketball/mens-college-basketball/teams"
 
           def warn(message):
               print(f"::warning::{message}", file=sys.stderr)
@@ -87,46 +93,177 @@ jobs:
                   raise ValueError("implausible headline")
               return title, url
 
+          def season_label():
+              today = dt.date.today()
+              start = today.year if today.month >= 10 else today.year - 1
+              return f"{start}-{(start + 1) % 100:02d}"
+
+          def from_12thman():
+              season = season_label()
+              url = f"https://12thman.com/sports/mens-basketball/schedule/season/{season}"
+              text = page_text(fetch(url))
+              overall = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", text)
+              if season not in text or not overall:
+                  raise ValueError("record or season not found")
+              conf = re.search(r"\bConference:?\s+(\d{1,2}-\d{1,2})\b", text)
+              return {"overall": overall[1], "conf": conf[1] if conf else None}
+
+          def espn_json(path):
+              for host in ("site.api.espn.com", "site.web.api.espn.com"):
+                  try:
+                      return json.loads(fetch(f"https://{host}{path}", tries=2))
+                  except (requests.RequestException, ValueError) as e:
+                      error = e
+              raise error
+
+          def espn_total(team):
+              return next(i["summary"] for i in team["record"]["items"] if i.get("type") == "total")
+
+          def from_espn():
+              team = espn_json(f"{ESPN_MBB}/{TEAM_ID}")["team"]
+              rank = team.get("rank")
+              return {"overall": espn_total(team), "conf": None,
+                      "rank": rank if rank and 1 <= rank <= 25 else None}
+
+          def from_texags():
+              text = page_text(fetch("https://texags.com/aggie-basketball"))
+              m = re.search(r"\b(\d{1,2}-\d{1,2})\s*\(\s*(\d{1,2}-\d{1,2})\s+SEC\s*\)(?=.{0,80}?\(\s*AP\s*\))", text)
+              if not m:
+                  raise ValueError("record box not found")
+              record = {"overall": m[1], "conf": m[2]}
+              ap = re.search(r"\b(\d{1,2}|UR)\s*\(\s*AP\s*\)", text[m.end():m.end() + 100])
+              if ap:
+                  record["rank"] = None if ap[1] == "UR" else int(ap[1])
+              return record
+
+          def get_record():
+              found = {}
+              for source in (from_texags, from_espn, from_12thman):
+                  try:
+                      found[source.__name__] = source()
+                  except Exception as e:
+                      warn(f"record {source.__name__}: {e}")
+              if not found:
+                  raise ValueError("all record sources failed")
+              votes = Counter(r["overall"] for r in found.values())
+              overall = votes.most_common(1)[0][0]
+              agreeing = [r for r in found.values() if r["overall"] == overall]
+              conf = next((r["conf"] for r in agreeing if r.get("conf")), None)
+              rank = next((found[n]["rank"] for n in ("from_texags", "from_espn")
+                           if "rank" in found.get(n, {})), None)
+              extras = ([f"{conf} SEC"] if conf else []) + ([f"No. {rank}"] if rank else [])
+              suffix = f" ({', '.join(extras)})" if extras else ""
+              return f"🏀 Men’s {overall}{suffix}"
+
+          def upcoming(games):
+              now = dt.datetime.now(EASTERN)
+              future = [g for g in games
+                        if (g["start"] > now if g["timed"] else g["start"].date() >= now.date())]
+              if not future:
+                  raise ValueError("no upcoming game")
+              return min(future, key=lambda g: g["start"])
+
+          def parse_clock(month, day, year, clock):
+              m = re.match(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m", clock or "", re.I)
+              hour, minute = 12, 0
+              if m:
+                  hour = int(m[1]) % 12 + (12 if m[3].lower() == "p" else 0)
+                  minute = int(m[2] or 0)
+              return dt.datetime(year, month, day, hour, minute, tzinfo=CENTRAL), bool(m)
+
+          def next_espn():
+              games = []
+              for event in espn_json(f"{ESPN_MBB}/{TEAM_ID}/schedule")["events"]:
+                  comp = event["competitions"][0]
+                  if comp.get("status", {}).get("type", {}).get("state") != "pre":
+                      continue
+                  us = next(c for c in comp["competitors"] if str(c["team"]["id"]) == TEAM_ID)
+                  them = next(c for c in comp["competitors"] if c is not us)
+                  start = dt.datetime.fromisoformat(event["date"].replace("Z", "+00:00"))
+                  games.append({
+                      "opp": them["team"].get("location") or them["team"]["displayName"],
+                      "opp_id": them["team"]["id"],
+                      "at": "at" if us["homeAway"] == "away" and not comp.get("neutralSite") else "vs",
+                      "start": start.astimezone(EASTERN),
+                      "timed": comp.get("timeValid", event.get("timeValid", True)),
+                  })
+              return upcoming(games)
+
+          def next_12thman():
+              soup = BeautifulSoup(fetch("https://12thman.com/sports/mens-basketball/schedule/text"), "html.parser")
+              season = season_label()
+              if season not in soup.get_text(" "):
+                  raise ValueError(f"page is not the {season} schedule")
+              first_year = int(season[:4])
+              games = []
+              for row in soup.find_all("tr"):
+                  cells = [" ".join(c.get_text(" ").split()) for c in row.find_all(["td", "th"])]
+                  if len(cells) < 4:
+                      continue
+                  date = re.search(r"\b(Nov|Dec|Jan|Feb|Mar|Apr)[a-z]* (\d{1,2})\b", cells[0])
+                  if not date:
+                      continue
+                  month = dt.datetime.strptime(date[1], "%b").month
+                  start, timed = parse_clock(month, int(date[2]), first_year + (month < 7), cells[1])
+                  games.append({"opp": cells[3].strip(" *"), "opp_id": None, "start": start,
+                                "timed": timed, "at": "at" if cells[2].lower() == "away" else "vs"})
+              return upcoming(games)
+
+          def next_texags():
+              soup = BeautifulSoup(fetch(TEXAGS), "html.parser")
+              strings = list(soup.stripped_strings)
+              today = dt.date.today()
+              games = []
+              for i, label in enumerate(strings[:-1]):
+                  when = re.fullmatch(r"(\d{1,2})/(\d{1,2}),\s*(.+)", strings[i + 1])
+                  if label != "MBB" or not when:
+                      continue
+                  names = [re.sub(r"^#?\d{1,2}\s+", "", x) for x in strings[i + 2:i + 9]
+                           if not re.fullmatch(r"#?\d{1,2}", x)][:3]
+                  if len(names) < 3 or "Texas A&M" not in names[:2]:
+                      continue
+                  away, home, venue = names
+                  month = int(when[1])
+                  year = today.year + (month < today.month - 6)
+                  start, timed = parse_clock(month, int(when[2]), year, when[3])
+                  is_road = away == "Texas A&M"
+                  games.append({"opp": home if is_road else away, "opp_id": None, "start": start,
+                                "timed": timed,
+                                "at": "at" if is_road and "Houston" not in venue else "vs"})
+              return upcoming(games)
+
+          def opponent_record(game):
+              team_id = game["opp_id"]
+              if not team_id:
+                  teams = espn_json(f"{ESPN_MBB}?limit=500")["sports"][0]["leagues"][0]["teams"]
+                  wanted = game["opp"].lower()
+                  team_id = next(t["team"]["id"] for t in teams
+                                 if wanted in (t["team"].get("location", "").lower(),
+                                               t["team"].get("displayName", "").lower()))
+              return espn_total(espn_json(f"{ESPN_MBB}/{team_id}")["team"])
+
           def get_next_game():
-              # Try 12thman.com men's basketball schedule
+              for source in (next_espn, next_12thman, next_texags):
+                  try:
+                      game = source()
+                      break
+                  except Exception as e:
+                      warn(f"next game {source.__name__}: {e}")
+              else:
+                  raise ValueError("all next-game sources failed")
               try:
-                  text = page_text(fetch("https://12thman.com/sports/mens-basketball/schedule"))
-                  # Look for next upcoming game pattern
-                  m = re.search(r'(vs|@)\s+([A-Za-z\s&]+?)\s+(\d{1,2}/\d{1,2}|\w+ \d{1,2})[^\n]{0,40}?(\d{1,2}:\d{2}\s*[ap]m)?', text, re.I)
-                  if m:
-                      opp = m.group(2).strip()
-                      when = m.group(3)
-                      time_str = m.group(4) or ""
-                      return f"Next: {m.group(1)} {opp} {when} {time_str}".strip()
-              except Exception as e:
-                  warn(f"12thman schedule: {e}")
-
-              # Fallback: ESPN API
-              try:
-                  data = json.loads(fetch("https://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/teams/245/schedule"))
-                  events = data.get("events", [])
-                  for ev in events:
-                      if ev.get("competitions"):
-                          comp = ev["competitions"][0]
-                          if comp.get("status", {}).get("type", {}).get("state") == "pre":
-                              opp = next((c["team"]["displayName"] for c in comp["competitors"] if c["team"]["id"] != "245"), "TBD")
-                              date = ev.get("date", "")
-                              return f"Next: vs {opp}"
-              except Exception as e:
-                  warn(f"ESPN schedule: {e}")
-
-              return "Next game TBD"
-
-          def get_mens_record():
-              # Reuse simplified record logic
-              try:
-                  text = page_text(fetch("https://12thman.com/sports/mens-basketball"))
-                  m = re.search(r'(\d{1,2}-\d{1,2})', text)
-                  if m:
-                      return f"🏀 Men’s {m.group(1)}"
+                  record = f" ({opponent_record(game)})"
               except Exception:
-                  pass
-              return "🏀 Men’s"
+                  record = ""
+              start = game["start"].astimezone(EASTERN) if game["timed"] else game["start"]
+              day = f"{start:%a}"
+              if (start.date() - dt.datetime.now(EASTERN).date()).days > 6:
+                  day += f" {start.month}/{start.day}"
+              if game["timed"]:
+                  clock = f"{start.hour % 12 or 12}:{start:%M %p} ET"
+              else:
+                  clock = "time TBD"
+              return f"Next: {game['at']} {game['opp']}{record} — {day} {clock}"
 
           def inject(page, tag, element_id, text, href=None):
               pattern = re.compile(
@@ -146,7 +283,6 @@ jobs:
                   raise SystemExit(f"expected one {tag} id={element_id}")
               return page
 
-          # Main
           path = "index.html"
           result = {"headline": None, "left": None, "right": None}
           link = None
@@ -154,23 +290,21 @@ jobs:
               result["headline"], link = get_headline()
           except Exception as e:
               warn(f"headline: {e}")
-          try:
-              result["left"] = get_mens_record()
-          except Exception as e:
-              warn(f"record: {e}")
-          try:
-              result["right"] = get_next_game()
-          except Exception as e:
-              warn(f"next game: {e}")
+          for key, getter in (("left", get_record), ("right", get_next_game)):
+              try:
+                  result[key] = getter()
+              except Exception as e:
+                  warn(str(e))
+          if not result["right"]:
+              result["right"] = "Next: TBD"
 
           with open(path, encoding="utf-8") as f:
               page = f.read()
           if result["headline"]:
               page = inject(page, "a", "headline-anchor", result["headline"], href=link)
-          if result["left"]:
-              page = inject(page, "div", "record-left", result["left"])
-          if result["right"]:
-              page = inject(page, "div", "record-right", result["right"])
+          for key, element_id in (("left", "record-left"), ("right", "record-right")):
+              if result[key]:
+                  page = inject(page, "div", element_id, result[key])
           with open(path, "w", encoding="utf-8") as f:
               f.write(page)
 
