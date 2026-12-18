@@ -2,9 +2,12 @@ name: Daily briefing update
 
 # Refreshes the TexAgs headline and the live Texas A&M men's sports rows (record, national
 # ranking, next opponent), then redeploys the page.
-# Runs at 4:00 AM and 6:30 AM Eastern (09:00 and 11:30 UTC in winter) so a game that ended
-# last night is already reflected when Dad sits down with his coffee. The second run is a
-# safety net, because GitHub can delay scheduled runs.
+# Runs at 4:17 AM and 6:43 AM Eastern, all year (GitHub reads these times in America/New_York, so
+# daylight saving time never shifts them) so a game that ended last night is already reflected
+# when Dad sits down with his coffee. The minutes avoid the busy top-of-hour slots. The second run
+# is a safety net, because GitHub can delay or skip scheduled runs.
+# If GitHub ever refuses the "timezone" lines, delete them and use these UTC times instead
+# (they drift one hour with daylight saving):  cron "17 9 * * *"  and  cron "43 11 * * *"
 #
 # Setup: uses the SHIP_API_KEY secret (repo > Settings > Secrets and variables > Actions).
 # This workflow only rewrites two things in index.html: the headline link and the JSON inside
@@ -15,8 +18,10 @@ name: Daily briefing update
 
 on:
   schedule:
-    - cron: "0 9 * * *"
-    - cron: "30 11 * * *"
+    - cron: "17 4 * * *"
+      timezone: "America/New_York"
+    - cron: "43 6 * * *"
+      timezone: "America/New_York"
   workflow_dispatch:
     inputs:
       headline_url:
@@ -33,7 +38,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
@@ -48,6 +53,7 @@ jobs:
       - name: Scrape and inject
         id: scrape
         continue-on-error: true
+        timeout-minutes: 13   # the script stops starting new requests after 9 minutes
         env:
           HEADLINE_URL: ${{ inputs.headline_url }}
         run: |
@@ -95,8 +101,14 @@ jobs:
               print(f"::warning::{message}", file=sys.stderr)
 
 
+          START = time.monotonic()
+          TIME_BUDGET = 9 * 60   # seconds; after this no new request is made, so what already worked still deploys
+
+
           def fetch(url, tries=3):
               for attempt in range(1, tries + 1):
+                  if time.monotonic() - START > TIME_BUDGET:
+                      raise requests.ConnectionError("time budget for this run is used up")
                   try:
                       r = requests.get(url, headers=HEADERS, timeout=20)
                       r.raise_for_status()
@@ -240,14 +252,35 @@ jobs:
           # "record": True only where the sport keeps an overall team win-loss record.
           SPORTS = [
               {"key": "football",   "emoji": "🏈", "label": "Football",           "kind": "espn", "path": "football/college-football"},
-              {"key": "basketball", "emoji": "🏀", "label": "Basketball",         "kind": "espn", "path": "basketball/mens-college-basketball"},
-              {"key": "baseball",   "emoji": "⚾", "label": "Baseball",           "kind": "espn", "path": "baseball/college-baseball"},
+              {"key": "basketball", "emoji": "🏀", "label": "Basketball",         "kind": "espn", "path": "basketball/mens-college-basketball", "postseason_pending": 5},
+              {"key": "baseball",   "emoji": "⚾", "label": "Baseball",           "kind": "espn", "path": "baseball/college-baseball", "postseason_pending": 7},
               {"key": "tennis",     "emoji": "🎾", "label": "Tennis",             "kind": "sidearm", "slugs": ["mens-tennis"], "record": True},
               {"key": "golf",       "emoji": "⛳", "label": "Golf",               "kind": "sidearm", "slugs": ["mens-golf", "golf"], "record": False},
           ]
           PREVIEW_DAYS = 7      # a sport appears this many days before its first game
           GRACE_DAYS = 3        # ...and stays this long after its last game (covers waits between postseason rounds)
           SEASON_GAP_DAYS = 75  # a "next game" this far after the last result belongs to next season
+
+
+          BAD_STATUS = re.compile(r"cancel|postpone|forfeit|no.?contest", re.I)
+
+
+          def event_status_text(event):
+              t = (event.get("competitions") or [{}])[0].get("status", {}).get("type", {})
+              return " ".join(str(t.get(k) or "") for k in ("name", "description", "detail", "shortDetail"))
+
+
+          def usable_events(events, now):
+              """Drop cancelled and postponed events (a rescheduled game returns with its new official date)
+              and events still marked upcoming although their start passed long ago (stale data)."""
+              out = []
+              for e in events:
+                  if BAD_STATUS.search(event_status_text(e)):
+                      continue
+                  if event_state(e) == "pre" and now - event_start(e) > dt.timedelta(hours=12):
+                      continue
+                  out.append(e)
+              return out
 
 
           def event_state(event):
@@ -287,8 +320,22 @@ jobs:
               return dt.datetime.fromisoformat(event["date"].replace("Z", "+00:00")).astimezone(EASTERN)
 
 
-          def is_active(events, now):
-              """Season-aware, not month-based. True while the team is in its season or postseason."""
+          def _won_postseason(event):
+              """True when this finished postseason game was won by Texas A&M (a tournament run continues)."""
+              typ = ((event.get("seasonType") or {}).get("type") or (event.get("season") or {}).get("type"))
+              if str(typ) != "3":
+                  return False
+              for c in (event.get("competitions") or [{}])[0].get("competitors", []):
+                  if str(c.get("team", {}).get("id")) == TEAM_ID:
+                      return c.get("winner") is True
+              return False
+
+
+          def is_active(events, now, pending_days=0):
+              """Season-aware, not month-based. True while the team is in its season or postseason.
+              pending_days: after a WON postseason game with no next game posted yet (a tournament round
+              still to be scheduled) the sport stays on for that many days. A regular-season finale, or a
+              lost postseason game, only gets the normal grace: nothing is assumed about qualification."""
               done = [event_start(e) for e in events if event_state(e) == "post"]
               live = [e for e in events if event_state(e) == "in"]
               pre = sorted(event_start(e) for e in events if event_state(e) == "pre")
@@ -297,6 +344,9 @@ jobs:
               if done and now - max(done) <= dt.timedelta(days=GRACE_DAYS):
                   return True
               if not pre:
+                  if pending_days and done:
+                      last = max((e for e in events if event_state(e) == "post"), key=event_start)
+                      return _won_postseason(last) and now - event_start(last) <= dt.timedelta(days=pending_days)
                   return False
               if not done:  # season not started: show only the week before the first game
                   return (pre[0].date() - now.date()).days <= PREVIEW_DAYS   # by calendar day
@@ -514,6 +564,22 @@ jobs:
               return 2
 
 
+          NOT_A_POLL = re.compile(r"seed|bracket|recruit|player|individual|heisman|\bnet\b|rpi|transfer|draft|class of|"
+                                  r"preseason all|all-?american|conference|award|watch ?list|strength|power", re.I)
+          IS_A_POLL = re.compile(r"\bap\b|associated press|coach|top\s*25|\bpoll\b|d1baseball|ncbwa|baseball america|usa today|"
+                                 r"collegiate baseball|cfp|college football playoff", re.I)
+
+
+          def poll_ok(poll):
+              """A national team poll by its own name: never a seed list, individual list or unrelated ranking."""
+              name = " ".join(str(poll.get(k) or "") for k in ("type", "name", "shortName", "headline", "title"))
+              if isinstance(poll.get("type"), dict):
+                  name += " " + " ".join(str(v) for v in poll["type"].values())
+              if NOT_A_POLL.search(name):
+                  return False
+              return bool(IS_A_POLL.search(name)) or not name.strip()   # an unnamed list on the rankings page itself
+
+
           def _ranks_from(items):
               out = {}
               for r in items or []:
@@ -524,17 +590,18 @@ jobs:
               return out
 
 
-          def _walk_rank_lists(node):
-              """Find lists of {team:{id}, current:N} anywhere in a page's embedded JSON."""
+          def _walk_rank_lists(node, parent=None):
+              """Find lists of {team:{id}, current:N} anywhere in a page's embedded JSON, with the poll
+              object that holds each (its name and date)."""
               if isinstance(node, list):
                   if node and all(isinstance(i, dict) for i in node) and _ranks_from(node):
-                      yield node
+                      yield node, parent or {}
                   else:
                       for i in node:
-                          yield from _walk_rank_lists(i)
+                          yield from _walk_rank_lists(i, parent)
               elif isinstance(node, dict):
                   for v in node.values():
-                      yield from _walk_rank_lists(v)
+                      yield from _walk_rank_lists(v, node)
 
 
           def _poll_from_web(cfg):
@@ -548,14 +615,15 @@ jobs:
                       data, _ = decoder.raw_decode(markup[m.end():])
                   except ValueError:
                       continue
-                  for items in _walk_rank_lists(data):
+                  for items, holder in _walk_rank_lists(data):
                       ranks = _ranks_from(items)
-                      if ranks:
+                      if ranks and poll_ok(holder):
+                          _POLL_DATE[cfg["path"]] = _poll_date(holder)
                           return ranks
               return {}
 
 
-          POLL_MAX_AGE = 120   # a poll published longer ago than this is last season's, never "current"
+          POLL_MAX_AGE = 60   # a poll published longer ago than this is last season's, never "current"
 
 
           def _poll_date(poll):
@@ -576,7 +644,7 @@ jobs:
               ranks = {}
               try:
                   data = espn_json(f"/apis/site/v2/sports/{cfg['path']}/rankings")
-                  for poll in sorted(data.get("rankings") or [], key=_poll_priority):
+                  for poll in sorted((p for p in (data.get("rankings") or []) if poll_ok(p)), key=_poll_priority):
                       ranks = _ranks_from(poll.get("ranks"))
                       if ranks:
                           _POLL_DATE[cfg["path"]] = _poll_date(poll)
@@ -654,6 +722,7 @@ jobs:
                       record = None
               except Exception as ex:
                   warn(f"{cfg['key']}: opponent record unavailable: {ex}")
+                  PARTIAL.append((cfg["key"], "opponent record unavailable"))
               rank = rank_of(cfg, team["id"], (them.get("curatedRank") or {}).get("current"), t)
               out = {"label": label, "start": start.isoformat(), "timed": bool(timed)}
               if record:
@@ -670,8 +739,8 @@ jobs:
           def sport_from_espn(cfg):
               """-> None when the sport is out of season, else the row. Raises on a failed fetch."""
               now = now_et()
-              events = espn_events(cfg)
-              if not is_active(events, now):
+              events = usable_events(espn_events(cfg), now)
+              if not is_active(events, now, cfg.get("postseason_pending", 0)):
                   return None
               row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
               team = team_page(cfg, TEAM_ID)
@@ -734,7 +803,8 @@ jobs:
           }
           _RANKS = {}
           _PUBLISHED = {}   # ranking key -> date the poll/ranking was published (not when we fetched it)
-          RANK_PROBLEMS = []   # ranking sources that could not be read this run
+          RANK_PROBLEMS = []
+          PARTIAL = []   # per-run notes: something a row shows could not be fully verified   # ranking sources that could not be read this run
           PREVIOUS = {}   # last page's sport rows
           RANK_KEEP_DAYS = 21   # (see below)
           RANK_KEEP_PUBLISHED_DAYS = 60   # ...and, when known, published no longer ago than this
@@ -781,19 +851,41 @@ jobs:
               return t
 
 
+          DATE_PATTERNS = (
+              (r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2}),?\s+(20\d\d)\b", lambda m: (m[3], dt.datetime.strptime(m[1], "%b").month, m[2])),
+              (r"\b(20\d\d)-(\d\d)-(\d\d)(?!\d)", lambda m: (m[1], m[2], m[3])),
+              (r"\b(\d{1,2})/(\d{1,2})/(20\d\d)\b", lambda m: (m[3], m[1], m[2])),
+          )
+          PUB_LABEL = r"(?:rankings?\s+as\s+of|as\s+of|last\s+updated|updated|published|released|poll\s+date|ranking\s+date|week\s+of)\s*:?\s*"
+          PUB_JSON = r"[\"'](?:datePublished|publishedAt|published|publishDate|lastUpdated|updatedAt|effectiveDate|rankingDate|rankDate|asOf)[\"']\s*:\s*[\"']"
+
+
+          def _parse_dates(chunk):
+              for pat, conv in DATE_PATTERNS:
+                  m = re.match(pat, chunk)
+                  if m:
+                      try:
+                          y, mo, d = conv(m)
+                          return dt.date(int(y), int(mo), int(d))
+                      except ValueError:
+                          return None
+              return None
+
+
           def _text_date(text, now):
-              """Newest plausible publication date mentioned in a page (or None)."""
+              """Publication date of a ranking page: only a date that FOLLOWS a publication label
+              ('Rankings as of', 'Last updated', 'Published', 'Week of') or a publication field in the page's
+              embedded data. Any other date on the page (events, copyright, article dates) is ignored, as
+              is a date in the future. Returns the newest such date, or None."""
               found = []
-              for m in re.finditer(rf"\b({MONTHS})[a-z]*\.?\s+(\d{{1,2}}),?\s+(20\d\d)\b", text):
-                  try:
-                      found.append(dt.date(int(m[3]), dt.datetime.strptime(m[1], "%b").month, int(m[2])))
-                  except ValueError:
-                      pass
-              for m in re.finditer(r"\b(20\d\d)-(\d\d)-(\d\d)\b", text):
-                  try:
-                      found.append(dt.date(int(m[1]), int(m[2]), int(m[3])))
-                  except ValueError:
-                      pass
+              for m in re.finditer(PUB_LABEL, text, re.I):
+                  d = _parse_dates(text[m.end():m.end() + 30])
+                  if d:
+                      found.append(d)
+              for m in re.finditer(PUB_JSON, text):
+                  d = _parse_dates(text[m.end():m.end() + 30])
+                  if d:
+                      found.append(d)
               found = [d for d in found if d <= now.date() + dt.timedelta(days=1)]
               return max(found) if found else None
 
@@ -905,7 +997,9 @@ jobs:
                       attempts.append("loaded but no ranking list recognised")
                       continue
                   text = BeautifulSoup(markup, "html.parser").get_text(" ")
-                  when = _text_date(text + " " + markup, now)   # visible dates plus dates inside embedded JSON
+                  if key == "tennis":
+                      harvest_ita_links(markup)   # opponent team-page addresses, as the ITA itself links them
+                  when = _text_date(" ".join(text.split()) + " " + markup, now)   # labelled publication dates only
                   season_ok = re.search(rf"\b{season_label(now.date())}\b|\b{season_label(now.date())[:4]}\b.{{0,3}}{season_label(now.date())[5:]}", text)
                   if when and (now.date() - when).days > src["max_age"]:
                       attempts.append(f"ranking page is dated {when}, too old to call current")
@@ -929,6 +1023,7 @@ jobs:
                   if not when or (now.date() - when).days > src["max_age"]:
                       raise RankSourceError(f"team page last updated {when}, too old to call current")
                   _PUBLISHED[key] = when.isoformat()
+                  PARTIAL.append((key, "only Texas A&M's own ranking could be read"))
                   if not 1 <= int(rank[1]) <= src["max_rank"]:
                       return {}
                   return {norm_team("Texas A&M"): int(rank[1])}
@@ -1203,6 +1298,8 @@ jobs:
                           where = "home"
                       if not title or NOT_VARSITY_RE.search(title) or NOT_VARSITY_RE.search(row_text):
                           continue
+                      if re.search(r"\b(cancel+ed|postponed|ppd)\b", row_text, re.I):
+                          continue   # not happening on that date; a rescheduled match appears under its new date
                       if not is_mens_event(row_text, title):
                           continue
                       key = (start.date(), title)
@@ -1286,31 +1383,99 @@ jobs:
           # colleges.wearecollegetennis.com/<TeamSlug>/Team shows each team's current-season dual-match
           # record. Only teams whose ITA address has been confirmed are looked up; a page is trusted only
           # if it names the current season, and singles/doubles figures are never read.
+          ITA_BASE = "https://colleges.wearecollegetennis.com"
+          # Verified men's team addresses. Other opponents are found from links on ITA pages already read
+          # (the national ranking list and Texas A&M's own team page); no address is ever guessed.
           ITA_TEAM_SLUGS = {"texas a and m": "TexasAMUniversityM", "texas san antonio": "UnivOfTexasSanAntonioM"}
-          _ITA_CACHE = {}
+          _ITA_PAGES = {}    # slug -> markup, or None when it could not be read
+          _ITA_CACHE = {}    # slug -> record or None
+          _ITA_FOUND = {}    # norm_team(link text) -> slug, from links on pages already read
+          SEASON_RE = re.compile(r"\b(20\d\d)\s*[-\u2013\u2014/]\s*(?:20)?(\d\d)\b")
+          DASH = r"[-\u2010-\u2015\u2212]"
+
+
+          def harvest_ita_links(markup):
+              """Remember men's team-page links (/<Slug>M/Team) with their visible team names."""
+              try:
+                  soup = BeautifulSoup(markup, "html.parser")
+              except Exception:
+                  return
+              for a in soup.find_all("a", href=True):
+                  m = re.match(r"^(?:https?://colleges\.wearecollegetennis\.com)?/([A-Za-z0-9_]+M)/Team\b", a["href"].strip())
+                  name = " ".join(a.get_text(" ").split())
+                  if m and 2 < len(name) < 60 and not re.fullmatch(r"(?i)team|view|details|more", name):
+                      _ITA_FOUND.setdefault(norm_team(name), m[1])
+
+
+          def ita_selected_season(markup):
+              """Start year of the season the page is actually showing (the selected menu option, a
+              'season' field, or a labelled 'Season: 2026-27'), never merely a season listed in a menu."""
+              soup = BeautifulSoup(markup, "html.parser")
+              for opt in soup.find_all(["option", "li", "button", "a", "span", "div"]):
+                  cls = " ".join(opt.get("class") or [])
+                  if opt.has_attr("selected") or opt.get("aria-selected") == "true" or opt.get("aria-current") in ("true", "page") \
+                          or re.search(r"\b(selected|is-selected|active)\b", cls):
+                      m = SEASON_RE.search(" ".join(opt.get_text(" ").split())[:40])
+                      if m and len(opt.get_text(" ").strip()) < 25:
+                          return int(m[1])
+              text = " ".join(soup.get_text(" ").split())
+              m = re.search(r"\bSeason\s*:?\s*" + SEASON_RE.pattern, text, re.I)
+              if m:
+                  return int(m[1])
+              m = re.search(r"[\"'](?:selectedSeason|currentSeason|season)[\"']\s*:\s*[\"']?(20\d\d)\s*[-\u2013/]", markup)
+              return int(m[1]) if m else None
 
 
           def parse_ita_record(markup, now):
+              """Overall dual-match win-loss of the CURRENT season from the page's 'Dual Match Statistics'
+              section. Conference, singles, doubles and individual figures are never read, and a page whose
+              selected season is not the current one returns None."""
+              if ita_selected_season(markup) != int(season_label(now.date())[:4]):
+                  return None
               text = " ".join(BeautifulSoup(markup, "html.parser").get_text(" ").split())
-              start = int(season_label(now.date())[:4])
-              if not re.search(rf"\b{start}\s*[-\u2013/]\s*(?:{start + 1}|{str(start + 1)[2:]})\b", text):
-                  return None  # no current-season label: could be last season's figures
-              m = re.search(r"(?:dual[\s-]*match(?:es)?(?:\s+record)?|dual\s+record|team\s+record)\W{0,12}(\d{1,2})\s*[-\u2013]\s*(\d{1,2})\b",
-                            text, re.I)
-              return f"{m[1]}-{m[2]}" if m else None
+              m = re.search(r"Dual\s+Match(?:es)?\s+Statistics", text, re.I)
+              if not m:
+                  return None
+              seg = text[m.end():m.end() + 700]
+              stop = re.search(r"\b(Singles|Doubles|Individual|Player|Roster|Schedule|Rankings?)\b", seg)
+              if stop:
+                  seg = seg[:stop.start()]
+              r = re.search(rf"\bOverall\s+win\s*{DASH}?\s*loss\W{{0,6}}(\d{{1,3}})\s*{DASH}\s*(\d{{1,3}})\b", seg, re.I)
+              return f"{int(r[1])}-{int(r[2])}" if r else None
+
+
+          def _ita_page(slug, team_name=None):
+              if slug not in _ITA_PAGES:
+                  try:
+                      markup = fetch(f"{ITA_BASE}/{slug}/Team", tries=2)
+                      harvest_ita_links(markup)
+                      _ITA_PAGES[slug] = markup
+                  except Exception as e:
+                      warn(f"ITA page for {team_name or slug} unavailable: {e}")
+                      _ITA_PAGES[slug] = None
+              return _ITA_PAGES[slug]
+
+
+          def ita_slug(team_name):
+              key = norm_team(team_name)
+              return ITA_TEAM_SLUGS.get(key) or _ITA_FOUND.get(key)
 
 
           def ita_record(team_name, now=None):
               now = now or now_et()
-              slug = ITA_TEAM_SLUGS.get(norm_team(team_name))
+              slug = ita_slug(team_name)
               if not slug:
                   return None
               if slug not in _ITA_CACHE:
-                  try:
-                      _ITA_CACHE[slug] = parse_ita_record(fetch(f"https://colleges.wearecollegetennis.com/{slug}/Team", tries=2), now)
-                  except Exception as e:
-                      warn(f"ITA record for {team_name} unavailable: {e}")
-                      _ITA_CACHE[slug] = None
+                  markup = _ita_page(slug, team_name)
+                  rec = None
+                  if markup:
+                      rec = parse_ita_record(markup, now)
+                      if rec is None:
+                          PARTIAL.append(("tennis", f"{team_name} record unavailable"))
+                  else:
+                      PARTIAL.append(("tennis", f"{team_name} record unavailable"))
+                  _ITA_CACHE[slug] = rec
               return _ITA_CACHE[slug]
 
 
@@ -1356,7 +1521,10 @@ jobs:
                           row["rank"], row["rank_as_of"] = prev["rank"], prev["rank_as_of"]
                           if prev.get("rank_published"):
                               row["rank_published"] = prev["rank_published"]
-              current = [g for g in games if g["end"].date() >= day]
+              # still to come or under way: a finished dual (it has a W/L result) is over even on its own day,
+              # while a multi-day event stays until its last day
+              current = [g for g in games if g["end"].date() >= day
+                         and not (g.get("result") and not EVENT_WORDS.search(g["title"]))]
               if current:
                   g = min(current, key=lambda g: (max(g["start"].date(), day), g["start"]))
                   start = g["start"]
@@ -1381,15 +1549,21 @@ jobs:
                       tv = " / ".join(dict.fromkeys(n for x in same for n in (x.get("tv") or "").split(" / ") if n))
                       prefix = {"away": "at ", "home": "vs. ", "neutral": "vs. "}.get(g["where"], "")
                       ranks = [ranked(n) for n in opps]
+                      recs = [g.get("opp_record") if len(opps) == 1 else None for _ in opps]
+                      if cfg.get("record"):
+                          recs = [r or ita_record(n, now) for r, n in zip(recs, opps)]
                       if len(opps) == 1:
                           nxt["label"] = prefix + opps[0]
-                          opp_rec = g.get("opp_record") or (ita_record(opps[0], now) if cfg.get("record") else None)
+                          opp_rec = recs[0]
                           if opp_rec:   # official schedule or the ITA team page, never guessed
                               nxt["record"] = opp_rec
                           if ranks[0]:
                               nxt["rank"] = ranks[0]
                       else:
-                          nxt["label"] = prefix + " & ".join(n + (f" (#{r})" if r else "") for n, r in zip(opps, ranks))
+                          def one(n, rec, rk):   # each simultaneous opponent carries its own record and ranking
+                              extra = ", ".join(x for x in (rec, f"#{rk}" if rk else "") if x)
+                              return n + (f" ({extra})" if extra else "")
+                          nxt["label"] = prefix + " & ".join(one(n, rec, rk) for n, rec, rk in zip(opps, recs, ranks))
                   if tv:
                       nxt["tv"] = tv
                   streams = " / ".join(dict.fromkeys(n for x in (same if not EVENT_WORDS.search(g["title"]) else [g])
@@ -1425,6 +1599,9 @@ jobs:
               read keeps its previous row and is reported as a failure."""
               _POLLS.clear()
               _ITA_CACHE.clear()
+              _ITA_PAGES.clear()
+              _ITA_FOUND.clear()
+              PARTIAL.clear()
               _POLL_DATE.clear()
               _POLL_STALE.clear()
               _PUBLISHED.clear()
@@ -1460,6 +1637,9 @@ jobs:
                   warn(problem + "; showing no ranking for it this run")  # yellow warning, not a red failure
                   if status.get(key) == "refreshed":
                       status[key] = "refreshed, but ranking unavailable (" + problem.split(": ", 1)[1][:80] + ")"
+              for key, why in dict.fromkeys(PARTIAL):   # something shown could not be fully verified
+                  if status.get(key, "").startswith("refreshed"):
+                      status[key] += ("; " if "partial:" in status[key] else ", partial: ") + why
               return rows, failures, status
 
 
@@ -1498,8 +1678,17 @@ jobs:
               return page
 
 
-          def inject_live(page, rows):
-              payload = json.dumps({"updated": now_et().date().isoformat(), "sports": rows},
+          def previous_meta(page):
+              m = re.search(r'<script type="application/json" id="live-data">(.*?)</script>', page, re.S)
+              try:
+                  data = json.loads(m[1])
+                  return data.get("headline_as_of") or data.get("updated")   # an old page without it: its own date, once
+              except Exception:
+                  return None
+
+
+          def inject_live(page, rows, headline_as_of=None):
+              payload = json.dumps({"updated": now_et().date().isoformat(), "headline_as_of": headline_as_of, "sports": rows},
                                    ensure_ascii=False).replace("</", "<\\/")
               pattern = re.compile(r'(<script type="application/json" id="live-data">)(.*?)(</script>)', re.S)
               page, n = pattern.subn(lambda m: m[1] + payload + m[3], page, count=1)
@@ -1523,12 +1712,13 @@ jobs:
               except Exception as e:
                   warn(f"headline: {e}")
                   problems.append("headline")
+              prev_headline_date = previous_meta(page)
               rows, failures, status = collect_sports(load_previous(page))
               problems += failures
 
               if headline:
                   page = inject(page, "a", "headline-anchor", headline, href=link)
-              page = inject_live(page, rows)
+              page = inject_live(page, rows, now_et().date().isoformat() if headline else prev_headline_date)
               after = DAILY_BLOCK.search(page)
               if not after or after[0] != daily_before[0]:
                   raise SystemExit("::error::daily content changed unexpectedly; not writing the page")
