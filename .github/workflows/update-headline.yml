@@ -49,6 +49,15 @@ jobs:
       - name: Install dependencies
         run: pip install requests beautifulsoup4
 
+      # Only the tennis lookups use a browser (the ITA team pages fill in their numbers with
+      # JavaScript). If this step fails, tennis falls back to plain requests; nothing else changes.
+      - name: Install headless browser for tennis records
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
       # If a source is down, that part of the page keeps its previous good value.
       - name: Scrape and inject
         id: scrape
@@ -828,7 +837,8 @@ jobs:
                       "ucf": "central florida", "utsa": "texas san antonio", "uconn": "connecticut",
                       "pitt": "pittsburgh", "byu": "brigham young", "unlv": "nevada las vegas",
                       "miami fl": "miami", "miami florida": "miami", "nc state": "north carolina state",
-                      "tamu": "texas a and m", "texas am": "texas a and m"}
+                      "tamu": "texas a and m", "texas am": "texas a and m", "uta": "texas arlington",
+                      "utep": "texas el paso", "utrgv": "texas rio grande valley"}
 
 
           def norm_team(name):
@@ -842,8 +852,10 @@ jobs:
               t = re.sub(r"\bst\.?\s*$", " state", t)               # 'Florida St.'
               t = re.sub(r"^st\.?\s+", "saint ", t)                  # 'St. John's'
               t = re.sub(r"[^a-z0-9 ]", " ", t)
-              t = re.sub(r"\buniversity\b|\bthe\b|\bof\b", " ", t)
+              t = re.sub(r"\buniv\b|\buniversity\b|\bthe\b|\bof\b", " ", t)   # 'Univ. Of Texas, Arlington' too
               t = _norm(t)
+              t = re.sub(r"^texas at ", "texas ", t)
+              t = re.sub(r"^ut (arlington|san antonio|el paso|rio grande valley|permian basin|tyler|dallas|austin)$", r"texas \1", t)
               t = _ALIASES.get(t, t)
               stripped = re.sub(rf"\s+(?:{_MASCOTS})$", "", t)       # trailing nickname
               if stripped and stripped != t:
@@ -982,6 +994,65 @@ jobs:
               return ranks_from_html(markup, max_rank)
 
 
+          def ranking_publication(markup, max_rank, now):
+              """Publication date of THE ranking: a labelled date in the ranking table's own caption, in the
+              few lines directly around it, or in the poll object that holds the list in embedded JSON.
+              A date elsewhere on the page (an article's 'Updated', a sidebar, a footer) is never used."""
+              soup = BeautifulSoup(markup, "html.parser")
+              best, best_n = None, 0
+              for t in soup.find_all("table"):
+                  n = sum(1 for row in t.find_all("tr") if _team_rank_cells(_cells(row), max_rank))
+                  if n > best_n:
+                      best, best_n = t, n
+              if best is not None and best_n >= 8:
+                  # only the ranking's own surroundings: its caption and the few elements directly before it
+                  # (skipping sidebars, news, articles, navigation and footers)
+                  skip_tag = {"aside", "nav", "footer", "header", "script", "style"}
+                  skip_cls = re.compile(r"side|news|article|related|footer|promo|nav|share|comment|ad-", re.I)
+                  pieces = [best.find("caption").get_text(" ")] if best.find("caption") else []
+                  for node in (best, best.parent):
+                      took = 0
+                      for sib in (node.find_previous_siblings() if node is not None else []):
+                          if took >= 3:
+                              break
+                          if sib.name in skip_tag or skip_cls.search(" ".join(sib.get("class") or []) + " " + (sib.get("id") or "")):
+                              continue
+                          pieces.append(sib.get_text(" "))
+                          took += 1
+                  context = " ".join(" ".join(pieces).split())
+                  d = _text_date(context, now)
+                  if d:
+                      return d
+              found = []
+              for tag in soup.find_all("script"):
+                  body = tag.string or ""
+                  if not body.lstrip().startswith(("{", "[")):
+                      continue
+                  try:
+                      data = json.loads(body)
+                  except ValueError:
+                      continue
+                  for items, holder in _walk_rank_lists_any(data, max_rank):
+                      blob = json.dumps({k: v for k, v in holder.items() if isinstance(v, (str, int))})
+                      d = _text_date(blob, now)
+                      if d:
+                          found.append(d)
+              return max(found) if found else None
+
+
+          def _walk_rank_lists_any(node, max_rank, parent=None):
+              """Like _walk_rank_lists but for any list that looks like a ranking (team name + rank)."""
+              if isinstance(node, list):
+                  if len(node) >= 8 and all(isinstance(i, dict) for i in node) and ranks_from_json(node, max_rank):
+                      yield node, parent or {}
+                  else:
+                      for i in node:
+                          yield from _walk_rank_lists_any(i, max_rank, parent)
+              elif isinstance(node, dict):
+                  for v in node.values():
+                      yield from _walk_rank_lists_any(v, max_rank, node)
+
+
           def _load_rank_table(key, now):
               src = RANK_SOURCES[key]
               attempts = []
@@ -999,7 +1070,7 @@ jobs:
                   text = BeautifulSoup(markup, "html.parser").get_text(" ")
                   if key == "tennis":
                       harvest_ita_links(markup)   # opponent team-page addresses, as the ITA itself links them
-                  when = _text_date(" ".join(text.split()) + " " + markup, now)   # labelled publication dates only
+                  when = ranking_publication(markup, src["max_rank"], now)   # scoped to the ranking itself
                   season_ok = re.search(rf"\b{season_label(now.date())}\b|\b{season_label(now.date())[:4]}\b.{{0,3}}{season_label(now.date())[5:]}", text)
                   if when and (now.date() - when).days > src["max_age"]:
                       attempts.append(f"ranking page is dated {when}, too old to call current")
@@ -1444,21 +1515,174 @@ jobs:
               return f"{int(r[1])}-{int(r[2])}" if r else None
 
 
-          def _ita_page(slug, team_name=None):
-              if slug not in _ITA_PAGES:
+          # The ITA team page fills in its statistics and schedule with JavaScript, so a plain request can
+          # come back without them. One narrowly scoped headless browser is therefore used, ONLY for the
+          # few ITA tennis pages a run needs, under hard time limits. Everything is optional: if the
+          # browser is not installed or anything is slow, tennis simply falls back to what plain requests
+          # and the official schedule provide, and the other sports are never affected.
+          ITA_BROWSER_BUDGET = 100   # seconds for ALL browser work in one run
+          ITA_PAGE_TIMEOUT = 15      # seconds per page
+          ITA_MAX_OPPONENT_LOOKUPS = 4
+          ITA_DIAG = []              # what each ITA retrieval actually returned (written to the run summary)
+
+
+          class ItaBrowser:
+              """One lazily started Chromium shared by every ITA lookup in the run."""
+
+              def __init__(self):
+                  self.t0 = time.monotonic()
+                  self.pw = self.browser = self.page = None
+                  self.dead = False
+                  self.json_seen = {}     # url (no query) -> size, JSON responses the page itself loaded
+                  self.lookups = 0
+
+              def left(self):
+                  return ITA_BROWSER_BUDGET - (time.monotonic() - self.t0)
+
+              def _start(self):
+                  if self.page or self.dead:
+                      return bool(self.page)
                   try:
-                      markup = fetch(f"{ITA_BASE}/{slug}/Team", tries=2)
-                      harvest_ita_links(markup)
-                      _ITA_PAGES[slug] = markup
+                      from playwright.sync_api import sync_playwright
+                      self.pw = sync_playwright().start()
+                      self.browser = self.pw.chromium.launch()
+                      self.page = self.browser.new_page(user_agent=HEADERS["User-Agent"])
+                      self.page.set_default_timeout(ITA_PAGE_TIMEOUT * 1000)
+                      self.page.on("response", self._on_response)
+                      return True
                   except Exception as e:
-                      warn(f"ITA page for {team_name or slug} unavailable: {e}")
-                      _ITA_PAGES[slug] = None
-              return _ITA_PAGES[slug]
+                      self.dead = True
+                      warn(f"ITA: headless browser unavailable ({type(e).__name__}); using plain requests only")
+                      return False
+
+              def _on_response(self, resp):
+                  try:
+                      if "json" in (resp.headers.get("content-type") or "") and resp.url.startswith(ITA_BASE.split("/", 3)[0] + "//"):
+                          self.json_seen[resp.url.split("?")[0]] = len(resp.body())
+                  except Exception:
+                      pass
+
+              def render(self, slug):
+                  """Rendered HTML of /<slug>/Team once the statistics have appeared, or None."""
+                  if self.left() < 5 or not self._start():
+                      return None
+                  try:
+                      self.page.goto(f"{ITA_BASE}/{slug}/Team", wait_until="domcontentloaded",
+                                     timeout=min(ITA_PAGE_TIMEOUT, self.left()) * 1000)
+                      self.page.wait_for_function("document.body && /Dual\\s+Match\\s+Statistics/i.test(document.body.innerText)",
+                                                  timeout=min(ITA_PAGE_TIMEOUT, max(self.left(), 1)) * 1000)
+                      # what the page DISPLAYS as selected (a script-set option has no attribute in the markup)
+                      self.page.evaluate("document.querySelectorAll('option').forEach(o => o.selected ? o.setAttribute('selected','') : o.removeAttribute('selected'))")
+                      return self.page.content()
+                  except Exception as e:
+                      warn(f"ITA browser page {slug}: {type(e).__name__}")
+                      return None
+
+              def opponent_slug(self, name):
+                  """On the page already open (Texas A&M's), click the opponent's name in the schedule and
+                  read the team address the site navigates to. Verified by the address shape; never guessed."""
+                  if self.page is None or self.left() < 8 or self.lookups >= ITA_MAX_OPPONENT_LOOKUPS:
+                      return None
+                  self.lookups += 1
+                  start_url = ""
+                  try:
+                      if "TexasAMUniversityM" not in self.page.url:   # the schedule to click on is Texas A&M's page
+                          self.page.goto(f"{ITA_BASE}/TexasAMUniversityM/Team", wait_until="domcontentloaded", timeout=8000)
+                          self.page.wait_for_function("document.body && /Dual\\s+Match\\s+Statistics/i.test(document.body.innerText)", timeout=8000)
+                      start_url = self.page.url
+                      key = norm_team(name)
+                      target = None
+                      for el in self.page.locator("a, [role=link], tr td, li").all()[:600]:
+                          txt = " ".join((el.inner_text(timeout=300) or "").split())
+                          if txt and len(txt) < 80 and norm_team(txt) == key:
+                              target = el
+                              break
+                      if target is None:
+                          return None
+                      target.click(timeout=4000)
+                      self.page.wait_for_url(re.compile(r"/[A-Za-z0-9_]+M/Team"), timeout=6000)
+                      m = re.search(r"/([A-Za-z0-9_]+M)/Team", self.page.url)
+                      return m[1] if m else None
+                  except Exception:
+                      return None
+                  finally:
+                      try:
+                          if start_url and self.page.url != start_url:
+                              self.page.goto(start_url, wait_until="domcontentloaded", timeout=8000)
+                      except Exception:
+                          pass
+
+              def close(self):
+                  for obj, fn in ((self.browser, "close"), (self.pw, "stop")):
+                      try:
+                          if obj:
+                              getattr(obj, fn)()
+                      except Exception:
+                          pass
+                  self.page = self.browser = self.pw = None
+
+
+          _BROWSER = [None]
+          USE_BROWSER = os.environ.get("ITA_BROWSER", "1") != "0"   # ITA_BROWSER=0 turns the headless browser off
+
+
+          def ita_browser():
+              if not USE_BROWSER:
+                  return None
+              if _BROWSER[0] is None:
+                  _BROWSER[0] = ItaBrowser()
+              return _BROWSER[0]
+
+
+          _BROWSER_LAST = [None]
+
+
+          def close_ita_browser():
+              if _BROWSER[0]:
+                  _BROWSER_LAST[0] = _BROWSER[0]
+                  _BROWSER[0].close()
+                  _BROWSER[0] = None
+
+
+          def _diag(slug, how, got_http, markup):
+              plain = " ".join(BeautifulSoup(markup, "html.parser").get_text(" ").split()) if markup else ""
+              ITA_DIAG.append({"slug": slug, "via": how, "http": got_http, "bytes": len(markup or ""),
+                               "has_stats_text": bool(re.search(r"Dual\s+Match\s+Statistics", plain, re.I)),
+                               "has_record_text": bool(re.search(r"Overall\s+win", plain, re.I))})
+
+
+          def _ita_page(slug, team_name=None):
+              """Markup of a team page: plain request first; if that has no statistics, the rendered page."""
+              if slug in _ITA_PAGES:
+                  return _ITA_PAGES[slug]
+              markup, status = None, "ok"
+              try:
+                  markup = fetch(f"{ITA_BASE}/{slug}/Team", tries=2)
+                  harvest_ita_links(markup)
+              except Exception as e:
+                  status = str(_http_status(e) or type(e).__name__)
+                  warn(f"ITA page for {team_name or slug} unavailable by plain request: {e}")
+              _diag(slug, "requests", status, markup)
+              if not (markup and re.search(r"Overall\s+win", " ".join(BeautifulSoup(markup, "html.parser").get_text(" ").split()), re.I)):
+                  br = ita_browser()
+                  rendered = br.render(slug) if br else None
+                  _diag(slug, "browser", "ok" if rendered else "none", rendered)
+                  if rendered:
+                      harvest_ita_links(rendered)
+                      markup = rendered
+              _ITA_PAGES[slug] = markup
+              return markup
 
 
           def ita_slug(team_name):
               key = norm_team(team_name)
-              return ITA_TEAM_SLUGS.get(key) or _ITA_FOUND.get(key)
+              slug = ITA_TEAM_SLUGS.get(key) or _ITA_FOUND.get(key)
+              if not slug and _ITA_PAGES.get("TexasAMUniversityM") and ita_browser() and ita_browser().page:
+                  # the schedule's opponent links are script-driven: let the site itself say where each leads
+                  found = ita_browser().opponent_slug(team_name)
+                  if found:
+                      _ITA_FOUND[key] = slug = found
+              return slug
 
 
           def ita_record(team_name, now=None):
@@ -1598,6 +1822,7 @@ jobs:
               A sport that is simply out of season is not a failure. A sport whose source could not be
               read keeps its previous row and is reported as a failure."""
               _POLLS.clear()
+              ITA_DIAG.clear()
               _ITA_CACHE.clear()
               _ITA_PAGES.clear()
               _ITA_FOUND.clear()
@@ -1640,6 +1865,7 @@ jobs:
               for key, why in dict.fromkeys(PARTIAL):   # something shown could not be fully verified
                   if status.get(key, "").startswith("refreshed"):
                       status[key] += ("; " if "partial:" in status[key] else ", partial: ") + why
+              close_ita_browser()
               return rows, failures, status
 
 
@@ -1651,6 +1877,12 @@ jobs:
               lines = ["## Briefing refresh", "", "| Source | Result |", "|---|---|",
                        f"| Headline | {'refreshed: ' + headline if headline_ok else 'FAILED - kept last known headline'} |"]
               lines += [f"| {k} | {v} |" for k, v in status.items()]
+              if ITA_DIAG:   # what the ITA site really returned to this runner, so the mechanism is visible
+                  lines += ["", "### Tennis (ITA) retrieval", "", "| Team page | Via | HTTP | Bytes | Has stats text | Has record text |", "|---|---|---|---|---|---|"]
+                  lines += [f"| {d['slug']} | {d['via']} | {d['http']} | {d['bytes']} | {d['has_stats_text']} | {d['has_record_text']} |" for d in ITA_DIAG]
+                  br = _BROWSER_LAST[0]
+                  if br and br.json_seen:
+                      lines += ["", "JSON the ITA page loaded for itself: " + ", ".join(f"`{u}` ({n} B)" for u, n in list(br.json_seen.items())[:8])]
               with open(path, "a", encoding="utf-8") as f:
                   f.write("\n".join(lines) + "\n")
 
