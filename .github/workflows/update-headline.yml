@@ -35,9 +35,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -102,9 +102,10 @@ jobs:
                       r.raise_for_status()
                       r.encoding = "utf-8"
                       return r.text
-                  except requests.RequestException:
-                      if attempt == tries:
-                          raise
+                  except requests.RequestException as e:
+                      code = getattr(getattr(e, "response", None), "status_code", None)
+                      if attempt == tries or (code and 400 <= code < 500 and code != 429):
+                          raise  # a 4xx will not fix itself on retry
                       time.sleep(2 * attempt)
 
 
@@ -257,18 +258,32 @@ jobs:
               return (event.get("competitions") or [{}])[0].get("status", {}).get("type", {}).get("state")
 
 
+          def _http_status(exc):
+              return getattr(getattr(exc, "response", None), "status_code", None)
+
+
           def espn_events(cfg):
+              """All scheduled events. ESPN answers 400/404 for a team schedule when the sport has no
+              season posted (for example baseball in December); that means "nothing scheduled", not a
+              failure. Any other error (timeout, 5xx, bad JSON) still raises."""
               base = f"/apis/site/v2/sports/{cfg['path']}/teams/{TEAM_ID}/schedule"
-              events = {}
-              for suffix in ("", "?seasontype=3"):  # regular season, then postseason (bowls / tournaments)
+              year = now_et().year
+              events, answered = {}, False
+              variants = ["", f"?season={year}", f"?season={year + 1}", "?seasontype=3"]  # + postseason
+              for suffix in variants:
                   try:
                       data = espn_json(base + suffix)
-                  except Exception:
-                      if not suffix:
+                  except Exception as e:
+                      if _http_status(e) in (400, 404):
+                          continue
+                      if suffix == "":
                           raise
                       continue
+                  answered = True
                   for e in data.get("events", []):
                       events[e.get("id") or e["date"]] = e
+              if not answered:
+                  print(f"{cfg['key']}: ESPN has no schedule posted (treated as out of season)", file=sys.stderr)
               return list(events.values())  # an empty season is a valid answer: nothing scheduled
 
 
@@ -366,6 +381,11 @@ jobs:
           MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
 
 
+          def season_label(today):
+              start = today.year if today.month >= 7 else today.year - 1
+              return f"{start}-{str(start + 1)[2:]}"
+
+
           def season_year(month, today=None):
               """Seasons run Jul-Jun: Jan-Jun belongs to the year after the one the season started in."""
               today = today or now_et().date()
@@ -409,7 +429,18 @@ jobs:
 
           def sport_from_sidearm(cfg):
               now = now_et()
-              markup = fetch(f"https://12thman.com/sports/{cfg['slug']}/schedule/text")
+              markup, last = None, None
+              for url in (f"https://12thman.com/sports/{cfg['slug']}/schedule/text",
+                          f"https://www.12thman.com/sports/{cfg['slug']}/schedule/text",
+                          f"https://12thman.com/sports/{cfg['slug']}/schedule/text/{season_label(now.date())}",
+                          f"https://12thman.com/sports/{cfg['slug']}/schedule"):
+                  try:
+                      markup = fetch(url, tries=2)
+                      break
+                  except requests.RequestException as e:
+                      last = e
+              if markup is None:
+                  raise last
               games = sidearm_games(markup, now.date())
               if not games:
                   raise ValueError("no schedule rows parsed")
