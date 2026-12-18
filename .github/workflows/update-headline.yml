@@ -63,11 +63,12 @@ jobs:
           def get_headline():
               try:
                   content = fetch(TEXAGS)
-                  m = re.search(r'<a[^>]+href="(/s/\d+/[^"]+)"[^>]*>\s*([^<]{25,140})\s*</a>', content)
-                  if m:
-                      title = html.unescape(m.group(2).strip())
-                      if len(title) > 20 and "advertise" not in title.lower():
-                          return title, "https://texags.com" + m.group(1)
+                  # Prefer stories that appear early and look recent
+                  matches = re.findall(r'<a[^>]+href="(/s/\d+/[^"]+)"[^>]*>\s*([^<]{20,160})\s*</a>', content)
+                  for href, title in matches[:6]:
+                      title = html.unescape(title.strip())
+                      if len(title) > 20 and "advertise" not in title.lower() and "rewind" not in title.lower():
+                          return title, "https://texags.com" + href
               except Exception as e:
                   warn(f"headline: {e}")
               return "Latest Story", TEXAGS
@@ -97,7 +98,6 @@ jobs:
                           continue
                       them = next(c for c in comp["competitors"] if str(c["team"]["id"]) != TEAM_ID)
                       opp = them["team"].get("location") or them["team"]["displayName"]
-                      # Opponent record
                       try:
                           opp_team = espn_json(f"{ESPN_MBB}/{them['team']['id']}")["team"]
                           opp_rec = next(i["summary"] for i in opp_team["record"]["items"] if i.get("type") == "total")
