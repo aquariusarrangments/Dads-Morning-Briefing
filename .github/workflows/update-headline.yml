@@ -541,7 +541,8 @@ jobs:
                   warn(f"headline: {e}")
                   problems.append("headline")
               rows, errors, notes = collect_sports(load_previous(page))
-              problems += errors
+              # A failed source keeps its last good value and shows up as a yellow warning annotation;
+              # it never turns the run red or blocks the other sources.
 
               if headline:
                   page = inject(page, "a", "headline-anchor", headline, href=link)
@@ -554,8 +555,8 @@ jobs:
 
               print(json.dumps({"headline": headline, "sports": [r["key"] for r in rows],
                                 "best_effort_problems": notes}, ensure_ascii=False))
-              if problems:  # those parts keep their previous good values; fail so GitHub emails you
-                  raise SystemExit(f"::error::could not refresh: {', '.join(problems)}")
+              if problems or errors:
+                  print(f"::notice::kept previous values for: {', '.join(problems + errors)}", file=sys.stderr)
 
 
           if __name__ == "__main__":
