@@ -242,16 +242,15 @@ jobs:
               {"key": "football",   "emoji": "🏈", "label": "Football",           "kind": "espn", "path": "football/college-football"},
               {"key": "basketball", "emoji": "🏀", "label": "Basketball",         "kind": "espn", "path": "basketball/mens-college-basketball"},
               {"key": "baseball",   "emoji": "⚾", "label": "Baseball",           "kind": "espn", "path": "baseball/college-baseball"},
-              {"key": "tennis",     "emoji": "🎾", "label": "Tennis",             "kind": "sidearm", "slug": "mens-tennis", "record": True},
-              {"key": "golf",       "emoji": "⛳", "label": "Golf",               "kind": "sidearm", "slug": "mens-golf", "record": False},
-              {"key": "track",      "emoji": "🏃", "label": "Track & Field",      "kind": "sidearm", "slug": "mens-track-and-field", "record": False},
-              {"key": "swimming",   "emoji": "🏊", "label": "Swimming & Diving",  "kind": "sidearm", "slug": "mens-swimming-and-diving", "record": False},
-              {"key": "xc",         "emoji": "🏃", "label": "Cross Country",      "kind": "sidearm", "slug": "mens-cross-country", "record": False},
+              {"key": "tennis",     "emoji": "🎾", "label": "Tennis",             "kind": "sidearm", "slugs": ["mens-tennis"], "record": True},
+              {"key": "golf",       "emoji": "⛳", "label": "Golf",               "kind": "sidearm", "slugs": ["mens-golf", "golf"], "record": False},
+              {"key": "track",      "emoji": "🏃", "label": "Track & Field",      "kind": "sidearm", "slugs": ["track-and-field", "mens-track-and-field"], "record": False},
+              {"key": "swimming",   "emoji": "🏊", "label": "Swimming & Diving",  "kind": "sidearm", "slugs": ["swimdive", "mens-swimming-and-diving"], "record": False},
+              {"key": "xc",         "emoji": "🏃", "label": "Cross Country",      "kind": "sidearm", "slugs": ["cross-country", "mens-cross-country"], "record": False},
           ]
           PREVIEW_DAYS = 7      # a sport appears this many days before its first game
           GRACE_DAYS = 3        # ...and stays this long after its last game (covers waits between postseason rounds)
           SEASON_GAP_DAYS = 75  # a "next game" this far after the last result belongs to next season
-          MEET_WINDOW_DAYS = 21 # sidearm sports: active if an event is within this many days ahead
 
 
           def event_state(event):
@@ -308,6 +307,97 @@ jobs:
               return gap <= dt.timedelta(days=SEASON_GAP_DAYS) or pre[0] - now <= dt.timedelta(days=PREVIEW_DAYS)
 
 
+          # ---------- national poll rankings ----------
+          # The team endpoint's "rank" field is unreliable, so rankings come from the poll itself:
+          # ESPN's rankings feed (AP Top 25 first, then the Coaches poll, then any other national poll),
+          # with ESPN's public rankings web page as a second source. Only ranks 1-25 count; a seed,
+          # a conference standing or a recruiting rank is never read.
+          WEB_RANKINGS = {"football/college-football": "college-football",
+                          "basketball/mens-college-basketball": "mens-college-basketball",
+                          "baseball/college-baseball": "college-baseball"}
+          _POLLS = {}
+
+
+          def _poll_priority(poll):
+              name = f"{poll.get('type', '')} {poll.get('name', '')} {poll.get('shortName', '')}".lower()
+              if re.search(r"\bap\b|associated press", name):
+                  return 0
+              if "coach" in name:
+                  return 1
+              return 2
+
+
+          def _ranks_from(items):
+              out = {}
+              for r in items or []:
+                  team = r.get("team") if isinstance(r, dict) else None
+                  rank = valid_rank(r.get("current")) if isinstance(r, dict) else None
+                  if team and team.get("id") is not None and rank:
+                      out[str(team["id"])] = rank
+              return out
+
+
+          def _walk_rank_lists(node):
+              """Find lists of {team:{id}, current:N} anywhere in a page's embedded JSON."""
+              if isinstance(node, list):
+                  if node and all(isinstance(i, dict) for i in node) and _ranks_from(node):
+                      yield node
+                  else:
+                      for i in node:
+                          yield from _walk_rank_lists(i)
+              elif isinstance(node, dict):
+                  for v in node.values():
+                      yield from _walk_rank_lists(v)
+
+
+          def _poll_from_web(cfg):
+              section = WEB_RANKINGS.get(cfg["path"])
+              if not section:
+                  return {}
+              markup = fetch(f"https://www.espn.com/{section}/rankings")
+              decoder = json.JSONDecoder()
+              for m in re.finditer(r"__espnfitt__['\"]?\]?\s*=\s*", markup):
+                  try:
+                      data, _ = decoder.raw_decode(markup[m.end():])
+                  except ValueError:
+                      continue
+                  for items in _walk_rank_lists(data):
+                      ranks = _ranks_from(items)
+                      if ranks:
+                          return ranks
+              return {}
+
+
+          def poll_ranks(cfg):
+              """-> {team id: rank 1-25} for the sport's national poll, or {} if no source answered."""
+              if cfg["path"] in _POLLS:
+                  return _POLLS[cfg["path"]]
+              ranks = {}
+              try:
+                  data = espn_json(f"/apis/site/v2/sports/{cfg['path']}/rankings")
+                  for poll in sorted(data.get("rankings") or [], key=_poll_priority):
+                      ranks = _ranks_from(poll.get("ranks"))
+                      if ranks:
+                          break
+              except Exception as e:
+                  warn(f"{cfg['key']}: ESPN rankings feed unavailable ({e}); trying the rankings page")
+              if not ranks:
+                  try:
+                      ranks = _poll_from_web(cfg)
+                  except Exception as e:
+                      warn(f"{cfg['key']}: ESPN rankings page unavailable ({e})")
+              _POLLS[cfg["path"]] = ranks
+              return ranks
+
+
+          def rank_of(cfg, team_id, curated=None, page=None):
+              """National rank (1-25) or None. When a poll answered, being absent from it means unranked."""
+              ranks = poll_ranks(cfg)
+              if ranks:
+                  return ranks.get(str(team_id))
+              return valid_rank(curated) or valid_rank((page or {}).get("rank"))
+
+
           def team_page(cfg, team_id):
               return espn_json(f"/apis/site/v2/sports/{cfg['path']}/teams/{team_id}")["team"]
 
@@ -337,16 +427,16 @@ jobs:
               label = f"{'at' if away else 'vs.'} {name}"
               if note:
                   label += f" ({note})"
-              record, rank = None, valid_rank((them.get("curatedRank") or {}).get("current"))
+              record, t = None, None
               try:
                   t = team_page(cfg, team["id"])
                   try:
                       record = espn_total(t)
                   except Exception:
                       record = None
-                  rank = rank or valid_rank(t.get("rank"))
               except Exception as ex:
-                  warn(f"{cfg['key']}: opponent record/rank unavailable: {ex}")
+                  warn(f"{cfg['key']}: opponent record unavailable: {ex}")
+              rank = rank_of(cfg, team["id"], (them.get("curatedRank") or {}).get("current"), t)
               out = {"label": label, "start": start.isoformat(), "timed": bool(timed)}
               if record:
                   out["record"] = record
@@ -367,7 +457,14 @@ jobs:
                   row["record"] = espn_total(team)
               except Exception:
                   pass  # omit rather than invent
-              rank = valid_rank(team.get("rank"))
+              curated = None
+              for e in sorted(events, key=event_start, reverse=True):  # newest game's poll rank as a fallback
+                  us = next((c for c in (e.get("competitions") or [{}])[0].get("competitors", [])
+                             if str(c.get("team", {}).get("id")) == TEAM_ID), None)
+                  if us and us.get("curatedRank"):
+                      curated = us["curatedRank"].get("current")
+                      break
+              rank = rank_of(cfg, TEAM_ID, curated, team)
               if rank:
                   row["rank"] = rank
               nxt = next_event_info(cfg, events, now)
@@ -376,9 +473,17 @@ jobs:
               return row
 
 
-          # ---------- sports without an ESPN schedule (12thman.com, best effort) ----------
+          # ---------- sports without an ESPN schedule (12thman.com official schedules) ----------
 
           MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
+          DATE_RE = re.compile(rf"\b({MONTHS})[a-z]*\.?\s+(\d{{1,2}})\b")
+          CLOCK_RE = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m\b", re.I)
+          # Events that do not involve the A&M men's varsity team as a team: women's-only meets and
+          # individual professional / non-collegiate events.
+          WOMEN_ONLY_RE = re.compile(r"women['\u2019]?s?\s+only|only\s+women", re.I)
+          NONCOLLEGIATE_RE = re.compile(r"\b(ITF|M15|M25|ATP|UTR|USATF|Olympic Trials|Pro-Am|alumni)\b", re.I)
+          HAS_WOMEN = re.compile(r"\bwomen|\(W\)|\bW:", re.I)
+          HAS_MEN = re.compile(r"\bmen\b|\bmen['\u2019]s\b|\(M\)|\bM:", re.I)
 
 
           def season_label(today):
@@ -394,7 +499,7 @@ jobs:
 
 
           def parse_clock(month, day, year, clock):
-              m = re.match(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m", clock or "", re.I)
+              m = CLOCK_RE.search(clock or "")
               hour, minute = 12, 0
               if m:
                   hour = int(m[1]) % 12 + (12 if m[3].lower() == "p" else 0)
@@ -402,65 +507,170 @@ jobs:
               return dt.datetime(year, month, day, hour, minute, tzinfo=CENTRAL), bool(m)
 
 
-          NOT_EVENT = re.compile(r"^(home|away|neutral|tba|tbd|h|a|n|\d{1,2}(:\d{2})?\s*[ap]\.?m\.?.*|[wlt],?\s*\d.*|\W*)$", re.I)
+          def is_mens_event(text, title=""):
+              """False for women's-only competitions and non-collegiate individual events."""
+              if WOMEN_ONLY_RE.search(text) or NONCOLLEGIATE_RE.search(title or text):
+                  return False
+              return not (HAS_WOMEN.search(text) and not HAS_MEN.search(text))
+
+
+          def clean_title(raw):
+              """-> (title, where). 'Texas A&M at LSU' -> ('LSU', 'away'); strips poll ranks."""
+              t = " ".join((raw or "").split())
+              t = re.split(r"\s*(?:Opponent:|Links?:|Recap|Box Score|PDF Results)", t)[0]
+              t = re.sub(r"\(\s*#?\d+(?:\s*/\s*#?\d+)?\s*\)\s*", "", t)  # '(#24/25)' / '(#15)' poll ranks
+              where = ""
+              m = re.match(r"^(?:Texas A&M(?: University)?\s+)?(at|vs\.?|versus)\s+(.*)$", t, re.I)
+              if m:
+                  where = "away" if m[1].lower() == "at" else "home"
+                  t = m[2]
+              t = re.sub(r"^Texas A&M\s+(at|vs\.?)\s+", "", t, flags=re.I)
+              return t.strip(" *-\u2013"), where
+
+
+          def _cells(row):
+              return [" ".join(c.get_text(" ").split()) for c in row.find_all(["td", "th"])]
 
 
           def sidearm_games(markup, today=None):
+              """Parse the official schedule table (both the /schedule and /schedule/text layouts).
+              Each game: title, where, start, end (dates), timed. Women's-only and non-collegiate
+              events are dropped."""
               soup = BeautifulSoup(markup, "html.parser")
-              games = []
-              for row in soup.find_all("tr"):
-                  cells = [" ".join(c.get_text(" ").split()) for c in row.find_all(["td", "th"])]
-                  if len(cells) < 3:
-                      continue
-                  date = re.search(rf"\b({MONTHS})[a-z]*\.? (\d{{1,2}})\b", cells[0])
-                  if not date:
-                      continue
-                  month = dt.datetime.strptime(date[1], "%b").month
-                  clock = next((c for c in cells[1:3] if re.match(r"\s*\d{1,2}(:\d{2})?\s*[ap]\.?\s*m", c, re.I)), "")
-                  start, timed = parse_clock(month, int(date[2]), season_year(month, today), clock)
-                  where = next((c.lower() for c in cells[1:4] if c.lower() in ("home", "away", "neutral")), "")
-                  title = next((c for c in cells[1:] if not NOT_EVENT.match(c)), "")
-                  title = re.sub(r"^(at|vs\.?)\s+", "", title, flags=re.I).strip(" *")
-                  if not title:
-                      continue
-                  games.append({"title": title, "where": where, "start": start, "timed": timed})
+              games, seen = [], set()
+              for table in soup.find_all("table"):
+                  idx = {"title": None, "where": None}
+                  for row in table.find_all("tr"):
+                      cells = _cells(row)
+                      if not cells:
+                          continue
+                      if row.find("th") and not row.find("td"):
+                          low = [c.lower() for c in cells]
+                          for i, c in enumerate(low):
+                              if idx["title"] is None and any(k in c for k in ("opponent", "teams", "team", "event")):
+                                  idx["title"] = i
+                              if c in ("at", "h/a", "home/away"):
+                                  idx["where"] = i
+                          continue
+                      if len(cells) < 2:
+                          continue
+                      first = next((i for i, c in enumerate(cells[:2]) if DATE_RE.search(c)), None)
+                      if first is None:
+                          continue
+                      dates = DATE_RE.findall(cells[first])
+                      month, day = dt.datetime.strptime(dates[0][0], "%b").month, int(dates[0][1])
+                      year = season_year(month, today)
+                      clock = cells[first] if CLOCK_RE.search(cells[first]) else next(
+                          (c for c in cells[first + 1:first + 3] if CLOCK_RE.search(c)), "")
+                      start, timed = parse_clock(month, day, year, clock)
+                      end = start
+                      if len(dates) > 1:
+                          em = dt.datetime.strptime(dates[1][0], "%b").month
+                          end = dt.datetime(season_year(em, today), em, int(dates[1][1]), 12, tzinfo=CENTRAL)
+                          if end < start:
+                              end = start
+                      ti = idx["title"] if idx["title"] is not None and idx["title"] < len(cells) else None
+                      if ti is None or DATE_RE.search(cells[ti]) and ti == first:
+                          ti = next((i for i in range(first + 1, len(cells))
+                                     if cells[i] and not CLOCK_RE.fullmatch(cells[i])
+                                     and cells[i].lower() not in ("home", "away", "neutral", "all day", "tba", "tbd", "h", "a", "n")
+                                     and not re.match(r"^[WLT],?\s*\d", cells[i])), None)
+                      if ti is None:
+                          continue
+                      title, where = clean_title(cells[ti])
+                      if not title:
+                          continue
+                      marker = next((c.lower() for c in cells if c.lower() in ("home", "away", "neutral")), "")
+                      if idx["where"] is not None and idx["where"] < len(cells) and cells[idx["where"]].lower() in ("at", "vs", "vs."):
+                          marker = "away" if cells[idx["where"]].lower() == "at" else "home"
+                      where = where or marker
+                      if not is_mens_event(" ".join(cells), title):
+                          continue
+                      key = (start.date(), title)
+                      if key in seen:
+                          continue  # the page lists every game twice (list view and table view)
+                      seen.add(key)
+                      games.append({"title": title, "where": where, "start": start, "end": end, "timed": timed})
+              if not games:
+                  games = _games_from_jsonld(soup, today)
               return games
+
+
+          def _games_from_jsonld(soup, today):
+              out, seen = [], set()
+              for tag in soup.find_all("script", type="application/ld+json"):
+                  try:
+                      data = json.loads(tag.string or "")
+                  except ValueError:
+                      continue
+                  for item in (data if isinstance(data, list) else [data]):
+                      if not isinstance(item, dict) or "Event" not in str(item.get("@type", "")):
+                          continue
+                      try:
+                          start = dt.datetime.fromisoformat(str(item["startDate"]).replace("Z", "+00:00"))
+                      except (KeyError, ValueError):
+                          continue
+                      if start.tzinfo is None:
+                          start = start.replace(tzinfo=CENTRAL)
+                      name = item.get("name") or ""
+                      title, where = clean_title(name)
+                      if not title or not is_mens_event(name, title) or (start.date(), title) in seen:
+                          continue
+                      seen.add((start.date(), title))
+                      out.append({"title": title, "where": where, "start": start, "end": start, "timed": True})
+              return out
+
+
+          def sidearm_active(games, day):
+              """Season-aware: active from a week before the first listed competition until a few days
+              after the last one, however long the holiday break or scheduling gap in between."""
+              first = min(g["start"].date() for g in games)
+              last = max(g["end"].date() for g in games)
+              return first - dt.timedelta(days=PREVIEW_DAYS) <= day <= last + dt.timedelta(days=GRACE_DAYS)
+
+
+          def fetch_sidearm(cfg):
+              """Try each known address; a page only counts if it yields real schedule rows."""
+              now = now_et()
+              problems = []
+              for slug in cfg["slugs"]:
+                  for host in ("12thman.com", "www.12thman.com"):
+                      for suffix in ("/schedule/text", "/schedule", f"/schedule/season/{season_label(now.date())}"):
+                          url = f"https://{host}/sports/{slug}{suffix}"
+                          try:
+                              markup = fetch(url, tries=2)
+                          except requests.RequestException as e:
+                              problems.append(f"{url}: {_http_status(e) or type(e).__name__}")
+                              continue
+                          games = sidearm_games(markup, now.date())
+                          if games:
+                              return markup, games
+                          problems.append(f"{url}: loaded but no schedule rows recognised")
+              raise ValueError("no usable schedule page (" + "; ".join(problems[:4]) + ")")
 
 
           def sport_from_sidearm(cfg):
               now = now_et()
-              markup, last = None, None
-              for url in (f"https://12thman.com/sports/{cfg['slug']}/schedule/text",
-                          f"https://www.12thman.com/sports/{cfg['slug']}/schedule/text",
-                          f"https://12thman.com/sports/{cfg['slug']}/schedule/text/{season_label(now.date())}",
-                          f"https://12thman.com/sports/{cfg['slug']}/schedule"):
-                  try:
-                      markup = fetch(url, tries=2)
-                      break
-                  except requests.RequestException as e:
-                      last = e
-              if markup is None:
-                  raise last
-              games = sidearm_games(markup, now.date())
-              if not games:
-                  raise ValueError("no schedule rows parsed")
               day = now.date()
-              window = [g for g in games
-                        if -GRACE_DAYS <= (g["start"].date() - day).days <= MEET_WINDOW_DAYS]
-              if not window:
-                  return None  # parsed fine; nothing is going on, so the sport is out of season
+              markup, games = fetch_sidearm(cfg)
+              if not sidearm_active(games, day):
+                  return None  # a valid schedule, but the season has not started or is over
               row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
               if cfg.get("record"):
-                  text = page_text(markup)
-                  m = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", text)
+                  m = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", page_text(markup))
                   if m:
                       row["record"] = m[1]
-              upcoming = sorted((g for g in games if g["start"].date() >= day), key=lambda g: g["start"])
-              if upcoming:
-                  g = upcoming[0]
-                  prefix = {"away": "at ", "home": "vs. ", "neutral": "vs. "}.get(g["where"], "")
-                  row["next"] = {"label": prefix + g["title"], "start": g["start"].astimezone(EASTERN).isoformat(),
-                                 "timed": g["timed"]}
+              current = [g for g in games if g["end"].date() >= day]
+              if current:
+                  g = min(current, key=lambda g: (max(g["start"].date(), day), g["start"]))
+                  start = g["start"]
+                  if start.date() < day:  # a multi-day meet already under way: show it as today's
+                      start, timed = dt.datetime(day.year, day.month, day.day, 12, tzinfo=CENTRAL), False
+                  else:
+                      timed = g["timed"]
+                  prefix = {"away": "at ", "home": "vs. "}.get(g["where"], "")
+                  row["next"] = {"label": prefix + g["title"], "start": start.astimezone(EASTERN).isoformat(),
+                                 "timed": timed}
               return row
 
 
@@ -476,20 +686,37 @@ jobs:
 
 
           def collect_sports(previous):
-              """-> (rows in SPORTS order, errors for ESPN sports, warnings for best-effort sports)."""
-              rows, errors, notes = [], [], []
+              """-> (rows in SPORTS order, failures, status per sport).
+              A sport that is simply out of season is not a failure. A sport whose source could not be
+              read keeps its previous row and is reported as a failure."""
+              _POLLS.clear()
+              rows, failures, status = [], [], {}
               for cfg in SPORTS:
                   getter = sport_from_espn if cfg["kind"] == "espn" else sport_from_sidearm
                   try:
                       row = getter(cfg)
+                      status[cfg["key"]] = "refreshed" if row else "out of season (not shown)"
                       print(f"{cfg['key']}: {'active' if row else 'out of season'}", file=sys.stderr)
                   except Exception as e:
-                      (errors if cfg["kind"] == "espn" else notes).append(f"{cfg['key']}: {e}")
-                      warn(f"{cfg['key']}: {e}; keeping the previous row if there is one")
+                      failures.append(f"{cfg['key']}: {e}")
                       row = previous.get(cfg["key"])
+                      status[cfg["key"]] = ("FAILED - kept last known data" if row else "FAILED - nothing to show")
+                      warn(f"{cfg['key']}: {e}; " + ("keeping the previous row" if row else "no previous row"))
                   if row:
                       rows.append(row)
-              return rows, errors, notes
+              return rows, failures, status
+
+
+          def write_summary(headline_ok, headline, status):
+              """A table on the run page: what refreshed and what only kept old data."""
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not path:
+                  return
+              lines = ["## Briefing refresh", "", "| Source | Result |", "|---|---|",
+                       f"| Headline | {'refreshed: ' + headline if headline_ok else 'FAILED - kept last known headline'} |"]
+              lines += [f"| {k} | {v} |" for k, v in status.items()]
+              with open(path, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
 
 
           DAILY_BLOCK = re.compile(r"// ===== STATIC DAILY CONTENT.*?// ===== END STATIC DAILY CONTENT =====", re.S)
@@ -540,9 +767,8 @@ jobs:
               except Exception as e:
                   warn(f"headline: {e}")
                   problems.append("headline")
-              rows, errors, notes = collect_sports(load_previous(page))
-              # A failed source keeps its last good value and shows up as a yellow warning annotation;
-              # it never turns the run red or blocks the other sources.
+              rows, failures, status = collect_sports(load_previous(page))
+              problems += failures
 
               if headline:
                   page = inject(page, "a", "headline-anchor", headline, href=link)
@@ -553,10 +779,11 @@ jobs:
               with open(path, "w", encoding="utf-8", newline="") as f:
                   f.write(page)
 
+              write_summary(bool(headline), headline, status)
               print(json.dumps({"headline": headline, "sports": [r["key"] for r in rows],
-                                "best_effort_problems": notes}, ensure_ascii=False))
-              if problems or errors:
-                  print(f"::notice::kept previous values for: {', '.join(problems + errors)}", file=sys.stderr)
+                                "status": status}, ensure_ascii=False))
+              if problems:  # the good parts are already written; this turns the run red after they deploy
+                  raise SystemExit(f"::error::could not refresh (previous values kept): {'; '.join(problems)}")
 
 
           if __name__ == "__main__":
@@ -602,22 +829,30 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Runs every time (not only when the page changed) so a rejected deploy is retried on the
+      # next run. Fails the run if the hosting service answers with anything but 2xx.
       - name: Deploy to original drop
-        if: steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         env:
           SHIP_API_KEY: ${{ secrets.SHIP_API_KEY }}
         run: |
-          curl -sS -X POST "https://ship.page/deploy/glory-brie-ahzlh" \
+          status=$(curl -sS -o deploy_response.txt -w "%{http_code}" -X POST "https://ship.page/deploy/glory-brie-ahzlh" \
             -H "Authorization: Bearer ${SHIP_API_KEY}" \
             -H "Content-Type: text/html" \
-            --data-binary @index.html
+            --data-binary @index.html) || status="000"
+          cat deploy_response.txt 2>/dev/null || true
           echo ""
-          echo "Deploy complete"
+          if [ "$status" -ge 200 ] 2>/dev/null && [ "$status" -lt 300 ]; then
+            echo "Deploy complete (HTTP $status)"
+          else
+            echo "::error::Deploy REJECTED by ship.page (HTTP $status). The live page was not updated."
+            exit 1
+          fi
 
-      # Turn the run red (GitHub emails you) if the headline or a football, basketball or
-      # baseball refresh failed, after the good parts have already been committed and deployed.
-      - name: Report scrape problems
-        if: steps.scrape.outcome == 'failure'
+      # Runs after the deploy. If the headline or any in-season sport could not be refreshed, the
+      # good parts are already live (failed ones keep their last known data) and the run turns
+      # red so GitHub notifies you. A sport that is merely out of season is not a failure.
+      - name: Report refresh failures
+        if: always() && steps.scrape.outcome == 'failure'
         run: |
-          echo "::error::At least one live value could not be refreshed. Check the Scrape step log."
+          echo "::error::Some live values could not be refreshed and kept their previous data. See the summary table on this run and the Scrape step log."
           exit 1
