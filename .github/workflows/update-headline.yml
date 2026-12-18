@@ -383,6 +383,38 @@ jobs:
               return broadcasters([s for s in strings if s])
 
 
+          # ---------- official live video streams (not TV networks) ----------
+          # Shown as "Live Stream (provider domain)". Only a link to a known video provider counts; the
+          # provider is read from the link's real address, not from the athletics site that carries it.
+          STREAM_PROVIDERS = {"playsight.com": "PlaySight.com", "flosports.tv": "FloSports.tv",
+                              "12thman.com": "12thMan.com", "youtube.com": "YouTube.com", "twitch.tv": "Twitch.tv"}
+          _NOT_VIDEO = re.compile(r"stat|score|radio|audio|listen|podcast|box\s*score|recap|highlight|replay|"
+                                  r"photo|ticket|preview|results|roster|archive|on demand", re.I)
+          _VIDEO_TEXT = re.compile(r"live\s*(video|stream)|watch(\s+live)?|stream|playsight|broadcast", re.I)
+
+
+          def streams_in_row(row):
+              """Official live-video providers linked from one schedule row -> 'PlaySight.com / 12thMan.com'."""
+              found = []
+              for a in row.find_all("a", href=True):
+                  label = _norm(" ".join([a.get_text(" "), a.get("title") or "", a.get("aria-label") or ""]
+                                         + [i.get("alt") or "" for i in a.find_all("img")]))
+                  href = a["href"].strip()
+                  m = re.match(r"^https?://(?:[\w-]+\.)*?([\w-]+\.[a-z]{2,3})(/[^?#]*)?", href, re.I)
+                  if not m or _NOT_VIDEO.search(label) or _NOT_VIDEO.search(m[2] or ""):
+                      continue
+                  domain, path = m[1].lower(), (m[2] or "").lower()
+                  name = STREAM_PROVIDERS.get(domain)
+                  if not name:
+                      continue
+                  if domain in ("12thman.com", "youtube.com", "twitch.tv"):  # a site that also hosts other pages
+                      if not _VIDEO_TEXT.search(label) or (domain == "12thman.com" and not re.search(r"live|watch|stream|video", path)):
+                          continue
+                  if name not in found:
+                      found.append(name)
+              return " / ".join(found)
+
+
           # ---------- national poll rankings ----------
           # The team endpoint's "rank" field is unreliable, so rankings come from the poll itself:
           # ESPN's rankings feed (AP Top 25 first, then the Coaches poll, then any other national poll),
@@ -555,6 +587,239 @@ jobs:
               return row
 
 
+          # ---------- sport-specific national rankings (tennis, golf, swimming, track, cross country) ----------
+          # Each sport uses its own national ranking, the same one for Texas A&M and its opponents:
+          #   swimming & diving  CSCAA Division I men's poll      (monthly post on cscaa.org)
+          #   cross country      USTFCCCA men's national coaches' poll   (ustfccca.org)
+          #   track & field      USTFCCCA men's national team TFRI       (ustfccca.org)
+          #   golf               Clippd Scoreboard NCAA Division I men's team rankings
+          #   tennis             ITA Division I men's team rankings
+          # A ranking is shown only if the source answered AND is current (dated within max_age days, or
+          # naming this season); a team that is not in the list is unranked. No seeds, conference
+          # standings, recruiting ranks or individual rankings are ever read.
+          RANK_SOURCES = {
+              "swimming": {"type": "wp", "host": "https://cscaa.org", "search": "Division I Poll",
+                           "title": r"division i(?![a-z])[^|]*poll", "not": r"dual|women's only",
+                           "section": r"Division I\s+Men", "max_age": 50, "max_rank": 25},
+              "xc":       {"type": "wp", "host": "https://www.ustfccca.org", "search": "Men's Cross Country National Coaches' Poll",
+                           "title": r"(?<![a-z])men.s cross country national coaches.{0,3} poll", "not": r"regional",
+                           "max_age": 45, "max_rank": 25},
+              "track":    {"type": "wp", "host": "https://www.ustfccca.org", "search": "Men's Track & Field National TFRI",
+                           "title": r"(?<![a-z])men.s (?:indoor|outdoor) track.{0,25}(?:tfri|rating index)", "not": r"regional|event\s*squad",
+                           "max_age": 21, "max_rank": 25},
+              "golf":     {"type": "page", "urls": ["https://scoreboard.clippd.com/rankings/leaderboard?rankingType=Team&gender=Men&division=NCAA+Division+I"],
+                           "max_age": 45, "max_rank": 50},
+              "tennis":   {"type": "page", "urls": ["https://colleges.wearecollegetennis.com/rankings?type=national&gender=M&divisionType=DIV1&matchFormat=TEAM&season={season}"],
+                           "max_age": 45, "max_rank": 25},
+          }
+          _ALIASES = {"ole miss": "mississippi", "usc": "southern california", "unc": "north carolina",
+                      "lsu": "louisiana state", "tcu": "texas christian", "smu": "southern methodist",
+                      "ucf": "central florida", "utsa": "texas san antonio", "uconn": "connecticut",
+                      "pitt": "pittsburgh", "byu": "brigham young", "unlv": "nevada las vegas",
+                      "miami fl": "miami", "miami (fl)": "miami", "texas aandm": "texas aandm"}
+          _RANKS = {}
+          RANK_PROBLEMS = []   # ranking sources that could not be read this run
+          PREVIOUS, PREVIOUS_FRESH = {}, False   # last page's sport rows, and whether they are recent
+
+
+          class RankSourceError(Exception):
+              pass
+
+
+          def norm_team(name):
+              """'Florida St.' / 'Florida State University' -> 'florida state'; Texas A&M -> 'texas aandm'."""
+              t = _norm(name).lower().replace("&", "aand")
+              t = re.sub(r"\(.*?\)|\[.*?\]|#\d+", " ", t)
+              t = re.sub(r"\buniversity\b|\buniv\b\.?|\bthe\b", " ", t)
+              t = re.sub(r"\bst\b\.?", "state", t)
+              t = re.sub(r"[^a-z0-9 ]", " ", t)
+              t = _norm(t)
+              return _ALIASES.get(t, t)
+
+
+          def _text_date(text, now):
+              """Newest plausible publication date mentioned in a page (or None)."""
+              found = []
+              for m in re.finditer(rf"\b({MONTHS})[a-z]*\.?\s+(\d{{1,2}}),?\s+(20\d\d)\b", text):
+                  try:
+                      found.append(dt.date(int(m[3]), dt.datetime.strptime(m[1], "%b").month, int(m[2])))
+                  except ValueError:
+                      pass
+              for m in re.finditer(r"\b(20\d\d)-(\d\d)-(\d\d)\b", text):
+                  try:
+                      found.append(dt.date(int(m[1]), int(m[2]), int(m[3])))
+                  except ValueError:
+                      pass
+              found = [d for d in found if d <= now.date() + dt.timedelta(days=1)]
+              return max(found) if found else None
+
+
+          def _team_rank_cells(cells, max_rank):
+              """One table row -> (rank, team) or None. Handles 'Rk | Prv | Team | ...' and '1 Iowa State'."""
+              for i, c in enumerate(cells[:3]):
+                  m = re.match(r"^#?(\d{1,3})(?:\.|\)|\s)?\s*(.*)$", c)
+                  if not m or not 1 <= int(m[1]) <= max_rank:
+                      continue
+                  team = m[2].strip()
+                  if not team:  # rank alone: the team is the first following cell that has letters
+                      team = next((x for x in cells[i + 1:i + 4] if re.search(r"[A-Za-z]{3}", x)), "")
+                  if re.search(r"[A-Za-z]{3}", team) and not re.fullmatch(r"(?i)rk|rank|team|prv|prev", team):
+                      return int(m[1]), team
+              return None
+
+
+          def ranks_from_html(markup, max_rank, section=None):
+              """{norm team: rank}. With `section`, only the first table after the heading that matches
+              it (the men's table on a page that also holds the women's)."""
+              soup = BeautifulSoup(markup, "html.parser")
+              tables = soup.find_all("table")
+              if section:
+                  pat = re.compile(section, re.I)
+                  tables = []
+                  for h in soup.find_all(["h1", "h2", "h3", "h4", "h5", "strong", "p", "b"]):
+                      if pat.search(h.get_text(" ")) and len(h.get_text()) < 60:
+                          t = h.find_next("table")
+                          if t:
+                              tables = [t]
+                              break
+              best = {}
+              for t in tables:
+                  got = {}
+                  for row in t.find_all("tr"):
+                      r = _team_rank_cells(_cells(row), max_rank)
+                      if r and norm_team(r[1]) not in got:
+                          got[norm_team(r[1])] = r[0]
+                  if len(got) > len(best):
+                      best = got
+              return best
+
+
+          _NAME_KEYS = ("teamName", "team_name", "schoolName", "school", "team", "name", "displayName", "institution")
+          _RANK_KEYS = ("rank", "nationalRank", "national_rank", "currentRank", "ranking", "position", "current")
+
+
+          def ranks_from_json(node, max_rank):
+              """Find the list of {team name, rank} in embedded page JSON."""
+              best = {}
+
+              def name_of(d):
+                  for k in _NAME_KEYS:
+                      v = d.get(k)
+                      if isinstance(v, dict):
+                          v = v.get("name") or v.get("displayName") or v.get("location")
+                      if isinstance(v, str) and re.search(r"[A-Za-z]{3}", v):
+                          return v
+                  return None
+
+              def walk(n):
+                  nonlocal best
+                  if isinstance(n, list):
+                      got = {}
+                      for d in n:
+                          if isinstance(d, dict):
+                              nm = name_of(d)
+                              rk = next((d[k] for k in _RANK_KEYS if isinstance(d.get(k), int) and not isinstance(d.get(k), bool)), None)
+                              if nm and rk and 1 <= rk <= max_rank:
+                                  got.setdefault(norm_team(nm), rk)
+                      if len(got) > len(best):
+                          best = got
+                      for d in n:
+                          walk(d)
+                  elif isinstance(n, dict):
+                      for v in n.values():
+                          walk(v)
+              walk(node)
+              return best
+
+
+          def _page_ranks(markup, max_rank):
+              soup = BeautifulSoup(markup, "html.parser")
+              for tag in soup.find_all("script"):
+                  body = tag.string or ""
+                  if tag.get("id") == "__NEXT_DATA__" or tag.get("type") == "application/json" or body.lstrip().startswith("{"):
+                      try:
+                          got = ranks_from_json(json.loads(body), max_rank)
+                      except ValueError:
+                          continue
+                      if len(got) >= 5:
+                          return got
+              return ranks_from_html(markup, max_rank)
+
+
+          def _load_rank_table(key, now):
+              src = RANK_SOURCES[key]
+              attempts = []
+              if src["type"] == "wp":
+                  url = (f"{src['host']}/wp-json/wp/v2/posts?per_page=20&orderby=date&order=desc"
+                         f"&search={requests.utils.quote(src['search'])}&_fields=date,link,title,content")
+                  try:
+                      posts = json.loads(fetch(url, tries=2))
+                  except Exception as e:
+                      raise RankSourceError(f"{src['host']} posts unavailable ({e})")
+                  for post in posts:
+                      title = BeautifulSoup((post.get("title") or {}).get("rendered", ""), "html.parser").get_text(" ")
+                      if not re.search(src["title"], title, re.I) or re.search(src["not"], title, re.I):
+                          continue
+                      try:
+                          posted = dt.datetime.fromisoformat(post["date"]).date()
+                      except (KeyError, ValueError):
+                          continue
+                      if (now.date() - posted).days > src["max_age"]:
+                          raise RankSourceError(f"newest poll '{title.strip()}' is dated {posted}, too old to call current")
+                      html = (post.get("content") or {}).get("rendered", "")
+                      table = ranks_from_html(html, src["max_rank"], src.get("section"))
+                      if len(table) >= 8:
+                          return table
+                      attempts.append(f"{title.strip()}: no ranking table found")
+                  raise RankSourceError("no current poll post found" + (f" ({'; '.join(attempts)})" if attempts else ""))
+              for url in src["urls"]:
+                  url = url.replace("{season}", season_label(now.date()))
+                  try:
+                      markup = fetch(url, tries=2)
+                  except requests.RequestException as e:
+                      attempts.append(f"{_http_status(e) or type(e).__name__}")
+                      continue
+                  table = _page_ranks(markup, src["max_rank"])
+                  if len(table) < 8:
+                      attempts.append("loaded but no ranking list recognised")
+                      continue
+                  text = BeautifulSoup(markup, "html.parser").get_text(" ")
+                  when = _text_date(text + " " + markup, now)   # visible dates plus dates inside embedded JSON
+                  season_ok = re.search(rf"\b{season_label(now.date())}\b|\b{season_label(now.date())[:4]}\b.{{0,3}}{season_label(now.date())[5:]}", text)
+                  if when and (now.date() - when).days > src["max_age"]:
+                      raise RankSourceError(f"ranking page is dated {when}, too old to call current")
+                  if not when and not season_ok:
+                      raise RankSourceError("ranking page shows no date or season, so it cannot be shown as current")
+                  return table
+              raise RankSourceError("; ".join(attempts) or "no source answered")
+
+
+          def rank_table(key, now=None):
+              now = now or now_et()
+              if key not in _RANKS:
+                  try:
+                      _RANKS[key] = _load_rank_table(key, now)
+                  except Exception as e:  # never fatal: the sport just shows no ranking
+                      _RANKS[key] = e
+              if isinstance(_RANKS[key], Exception):
+                  raise _RANKS[key]
+              return _RANKS[key]
+
+
+          def team_rank(key, name):
+              """National rank (1..max) of a team in this sport's ranking, or None if unranked.
+              Raises RankSourceError if no current ranking could be read."""
+              return rank_table(key).get(norm_team(name))
+
+
+          def split_opponents(title):
+              """'Florida State & Auburn' -> ['Florida State', 'Auburn'] for head-to-head meets only."""
+              if EVENT_WORDS.search(title):
+                  return [title]
+              parts = [x.strip() for x in re.split(r"\s+&\s+|\s+and\s+|\s*,\s*|\s*/\s*|\s*;\s*", title) if x.strip()]
+              return parts if len(parts) > 1 and all(len(x) > 2 for x in parts) else [title]
+
+
           # ---------- sports without an ESPN schedule (12thman.com official schedules) ----------
 
           MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
@@ -650,19 +915,31 @@ jobs:
               home_hint = bool(HOME_CITY.search(t)) or home_hint
               t = HOME_CITY.sub("", t)
               # whatever venue / city text is still stuck on the end: find where it starts
-              starts = []
-              m = CITY_STATE.search(t)
-              if m:
-                  starts.append(m.start())
-              m = re.search(rf"(?<!\w)(?:{VENUE_WORDS})(?!\w)", t)
-              if m:
-                  head = t[:m.start()].rstrip()
-                  prev = re.search(r"\s+[A-Z][\w.'-]*$", head)       # one-word venue name before "Center"
-                  starts.append(prev.start() if prev and prev.start() > 0 else len(head))
-              if starts:
-                  cut = min(starts)
-                  ev = [x for x in EVENT_WORDS.finditer(t[:cut + 1])]
-                  t = t[:ev[-1].end()] if ev else t[:cut]
+              def tail_start(s):
+                  starts = []
+                  m = CITY_STATE.search(s)
+                  if m:
+                      starts.append(m.start())
+                  m = re.search(rf"(?<!\w)(?:{VENUE_WORDS})(?!\w)", s)
+                  if m:
+                      head = s[:m.start()].rstrip()
+                      prev = re.search(r"\s+[A-Z][\w.'-]*$", head)       # one-word venue name before "Center"
+                      starts.append(prev.start() if prev and prev.start() > 0 else len(head))
+                  return min(starts) if starts else None
+
+              ev = EVENT_WORDS.search(t)
+              if ev:  # a named event: venue words inside its name ("Indoor Track and Field Championships") stay
+                  end = ev.end()
+                  more = EVENT_WORDS.match(t, end + 1) if t[end:end + 1] == " " else None
+                  while more:
+                      end = more.end()
+                      more = EVENT_WORDS.match(t, end + 1) if t[end:end + 1] == " " else None
+                  if tail_start(t[end:]) is not None:
+                      t = t[:end]
+              else:
+                  cut = tail_start(t)
+                  if cut is not None:
+                      t = t[:cut]
               t = t.strip(" *-\u2013,")
               if not where and home_hint and not EVENT_WORDS.search(t):
                   where = "home"
@@ -790,7 +1067,7 @@ jobs:
                           continue  # the page lists every game twice (list view and table view)
                       seen.add(key)
                       games.append({"title": title, "where": where, "start": start, "end": end, "timed": timed,
-                                    "tv": broadcasters(_row_strings(row))})
+                                    "tv": broadcasters(_row_strings(row)), "stream": streams_in_row(row)})
               if not games:
                   games = _games_from_jsonld(soup, today)
               return games
@@ -887,6 +1164,20 @@ jobs:
                       row_rec = dual_record(markup)
                       if row_rec:
                           row["record"] = row_rec
+              # Texas A&M's own national ranking in this sport's poll
+              ranked = lambda name: None
+              if cfg["key"] in RANK_SOURCES:
+                  try:
+                      rank_table(cfg["key"], now)
+                      ranked = lambda name: team_rank(cfg["key"], name)
+                      mine = ranked("Texas A&M")
+                      if mine:
+                          row["rank"] = mine
+                  except RankSourceError as e:
+                      RANK_PROBLEMS.append(f"{cfg['key']} rankings: {e}")
+                      prev = PREVIOUS.get(cfg["key"]) or {}
+                      if prev.get("rank") and PREVIOUS_FRESH:  # last known rank, only while it is recent
+                          row["rank"] = prev["rank"]
               current = [g for g in games if g["end"].date() >= day]
               if current:
                   g = min(current, key=lambda g: (max(g["start"].date(), day), g["start"]))
@@ -895,10 +1186,36 @@ jobs:
                       start, timed = dt.datetime(day.year, day.month, day.day, 12, tzinfo=CENTRAL), False
                   else:
                       timed = g["timed"]
-                  row["next"] = {"label": label_for(g["title"], g["where"]),
-                                 "start": start.astimezone(EASTERN).isoformat(), "timed": timed}
-                  if g.get("tv"):
-                      row["next"]["tv"] = g["tv"]
+                  nxt = {"start": start.astimezone(EASTERN).isoformat(), "timed": timed}
+                  if EVENT_WORDS.search(g["title"]):
+                      nxt["label"] = label_for(g["title"], g["where"])           # a multi-team event: no opponents
+                      tv = g.get("tv")
+                  else:
+                      # head-to-head meet(s): every opponent that A&M faces at the same time (one row per
+                      # opponent, or "Florida State & Auburn" in one title)
+                      same = [x for x in current if x["start"] == g["start"] and x["end"] == g["end"]
+                              and not EVENT_WORDS.search(x["title"])]
+                      opps = []
+                      for x in same:
+                          for name in split_opponents(x["title"]):
+                              if name not in opps:
+                                  opps.append(name)
+                      tv = " / ".join(dict.fromkeys(n for x in same for n in (x.get("tv") or "").split(" / ") if n))
+                      prefix = {"away": "at ", "home": "vs. ", "neutral": "vs. "}.get(g["where"], "")
+                      ranks = [ranked(n) for n in opps]
+                      if len(opps) == 1:
+                          nxt["label"] = prefix + opps[0]
+                          if ranks[0]:
+                              nxt["rank"] = ranks[0]
+                      else:
+                          nxt["label"] = prefix + " & ".join(n + (f" (#{r})" if r else "") for n, r in zip(opps, ranks))
+                  if tv:
+                      nxt["tv"] = tv
+                  streams = " / ".join(dict.fromkeys(n for x in (same if not EVENT_WORDS.search(g["title"]) else [g])
+                                                     for n in (x.get("stream") or "").split(" / ") if n))
+                  if streams:
+                      nxt["stream"] = streams
+                  row["next"] = nxt
               return row
 
 
@@ -918,6 +1235,10 @@ jobs:
               A sport that is simply out of season is not a failure. A sport whose source could not be
               read keeps its previous row and is reported as a failure."""
               _POLLS.clear()
+              _RANKS.clear()
+              RANK_PROBLEMS.clear()
+              PREVIOUS.clear()
+              PREVIOUS.update(previous)
               rows, failures, status = [], [], {}
               for cfg in SPORTS:
                   getter = sport_from_espn if cfg["kind"] == "espn" else sport_from_sidearm
@@ -932,6 +1253,11 @@ jobs:
                       warn(f"{cfg['key']}: {e}; " + ("keeping the previous row" if row else "no previous row"))
                   if row:
                       rows.append(row)
+              for problem in RANK_PROBLEMS:  # sport still shown, just without a ranking it could not verify
+                  key = problem.split()[0]
+                  warn(problem + "; showing no ranking for it this run")  # yellow warning, not a red failure
+                  if status.get(key) == "refreshed":
+                      status[key] = "refreshed, but ranking unavailable (" + problem.split(": ", 1)[1][:80] + ")"
               return rows, failures, status
 
 
@@ -995,6 +1321,13 @@ jobs:
               except Exception as e:
                   warn(f"headline: {e}")
                   problems.append("headline")
+              global PREVIOUS_FRESH
+              try:
+                  last = dt.date.fromisoformat(json.loads(re.search(
+                      r'<script type="application/json" id="live-data">(.*?)</script>', page, re.S)[1]).get("updated") or "")
+                  PREVIOUS_FRESH = 0 <= (now_et().date() - last).days <= 21   # a kept ranking must be recent
+              except Exception:
+                  PREVIOUS_FRESH = False
               rows, failures, status = collect_sports(load_previous(page))
               problems += failures
 
