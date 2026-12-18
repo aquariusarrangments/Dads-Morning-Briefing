@@ -1,145 +1,577 @@
 name: Daily briefing update
 
+# Refreshes the TexAgs headline and the live Texas A&M men's sports rows (record, national
+# ranking, next opponent), then redeploys the page.
+# Runs at 4:00 AM and 6:30 AM Eastern (09:00 and 11:30 UTC in winter) so a game that ended
+# last night is already reflected when Dad sits down with his coffee. The second run is a
+# safety net, because GitHub can delay scheduled runs.
+#
+# Setup: uses the SHIP_API_KEY secret (repo > Settings > Secrets and variables > Actions).
+# This workflow only rewrites two things in index.html: the headline link and the JSON inside
+# <script id="live-data">. The 730 daily cards live in a separate block that the script
+# verifies is byte-for-byte unchanged, and a guard step refuses to commit or deploy a page
+# whose daily content is missing. The daily cards advance by calendar date inside the page
+# itself, so they never depend on this workflow having run.
+
 on:
   schedule:
     - cron: "0 9 * * *"
     - cron: "30 11 * * *"
   workflow_dispatch:
+    inputs:
+      headline_url:
+        description: "Optional: force a specific texags.com story URL"
+        required: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: briefing
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: Install dependencies
         run: pip install requests beautifulsoup4
+
+      # If a source is down, that part of the page keeps its previous good value.
       - name: Scrape and inject
+        id: scrape
+        continue-on-error: true
+        env:
+          HEADLINE_URL: ${{ inputs.headline_url }}
         run: |
           python - index.html <<'PYEOF'
+          #!/usr/bin/env python3
+          """Refresh the TexAgs lead headline and the live Texas A&M men's sports rows in index.html.
+
+          Usage: python update_page.py index.html
+          Only two things in the page are ever written: <a id="headline-anchor"> and the JSON in
+          <script id="live-data">. The 365-date daily content block is verified byte-for-byte unchanged.
+          A source that fails keeps its previous value; nothing is guessed.
+          """
           import datetime as dt
           import html
           import json
+          import os
           import re
           import sys
           import time
+          from collections import Counter
+          from urllib.parse import urljoin, urlsplit
           from zoneinfo import ZoneInfo
+
           import requests
           from bs4 import BeautifulSoup
 
-          HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+          HEADERS = {
+              "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                             "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
+              "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+              "Accept-Language": "en-US,en;q=0.9",
+          }
           TEXAGS = "https://texags.com/"
-          EASTERN = ZoneInfo("America/New_York")
-          TEAM_ID = "245"
-          ESPN_MBB = "/apis/site/v2/sports/basketball/mens-college-basketball/teams"
+          # Manual headline pin: used through PIN_UNTIL (Eastern), then ignored.
+          # Set PIN_URL = "" to turn it off.
+          PIN_URL = ""
+          PIN_UNTIL = dt.date(2026, 12, 16)
+          NOT_STORIES = {"22806", "29227"}  # "Advertise With Us" and the podcasts menu link
+          EASTERN, CENTRAL = ZoneInfo("America/New_York"), ZoneInfo("America/Chicago")
+          TEAM_ID = "245"  # Texas A&M on ESPN (same id in every ESPN college sport)
 
-          def fetch(url):
-              r = requests.get(url, headers=HEADERS, timeout=20)
-              r.raise_for_status()
-              return r.text
 
-          def espn_json(path):
-              for host in ("site.api.espn.com", "site.web.api.espn.com"):
+          def warn(message):
+              # GitHub Actions turns this into a visible annotation. stderr keeps stdout pure JSON.
+              print(f"::warning::{message}", file=sys.stderr)
+
+
+          def fetch(url, tries=3):
+              for attempt in range(1, tries + 1):
                   try:
-                      return json.loads(fetch(f"https://{host}{path}"))
-                  except Exception:
+                      r = requests.get(url, headers=HEADERS, timeout=20)
+                      r.raise_for_status()
+                      r.encoding = "utf-8"
+                      return r.text
+                  except requests.RequestException:
+                      if attempt == tries:
+                          raise
+                      time.sleep(2 * attempt)
+
+
+          def page_text(markup):
+              soup = BeautifulSoup(markup, "html.parser")
+              for tag in soup(["script", "style"]):
+                  tag.decompose()
+              return " ".join(soup.get_text(" ").split())
+
+
+          # ---------- headline ----------
+
+          LEAD_HINT = re.compile(r"hero|featured|lead|top-?stor|main-?stor|headline|jumbo|slider|carousel|splash|banner", re.I)
+          SIDE_HINT = re.compile(r"nav|menu|footer|sidebar|aside|popular|trending|recruit|podcast|premium|promo|"
+                                 r"widget|related|comment|forum|ticker|score", re.I)
+
+
+          def lead_score(a):
+              """Higher = more likely the main story. Uses where the link sits, not just its order."""
+              score = 0
+              node = a
+              while node is not None and getattr(node, "name", None):
+                  label = " ".join(node.get("class", [])) + " " + (node.get("id") or "")
+                  if node.name in ("nav", "footer", "aside", "header") or SIDE_HINT.search(label):
+                      score -= 6
+                  elif LEAD_HINT.search(label):
+                      score += 6
+                  if node.name in ("h1", "h2"):
+                      score += 4
+                  elif node.name == "h3":
+                      score += 2
+                  node = node.parent
+              if a.find("img") or (a.parent and a.parent.find("img")):
+                  score += 2  # lead stories carry the big photo
+              words = len(a.get_text(" ").split())
+              score += 2 if words >= 5 else (-2 if words <= 1 else 0)  # real headlines are sentences
+              return score
+
+
+          def find_lead(markup):
+              """Pick the home-page story link that looks most like the lead: /s/<id>/<three-or-more-words>.
+              Links are scored by position in the page's structure (hero/featured block, heading tags,
+              a photo, not nav/sidebar/footer); page order only breaks ties."""
+              soup = BeautifulSoup(markup, "html.parser")
+              stories = {}  # url -> {"text", "score", "order"}
+              for order, a in enumerate(soup.find_all("a", href=True)):
+                  url = urljoin(TEXAGS, a["href"])
+                  parts = urlsplit(url)
+                  m = re.fullmatch(r"/s/(\d+)/([a-z0-9-]+)/?", parts.path)
+                  if not (parts.netloc.removeprefix("www.") == "texags.com" and m
+                          and m[1] not in NOT_STORIES and len(m[2].split("-")) >= 3):
                       continue
-              raise ValueError("ESPN failed")
+                  text = " ".join(a.get_text(" ").split())
+                  score = lead_score(a)
+                  info = stories.setdefault(url, {"text": "", "score": score, "order": order})
+                  # A card can link twice (image, then title): keep the first text and the best score.
+                  info["text"] = info["text"] or text
+                  info["score"] = max(info["score"], score)
+              if not stories:
+                  raise ValueError("no story link found on TexAgs home page")
+              ranked = sorted(stories.items(), key=lambda kv: (-kv[1]["score"], kv[1]["order"]))
+              for n, (url, i) in enumerate(ranked[:8], 1):
+                  print(f"headline candidate {n} (score {i['score']}, order {i['order']}): {url} | {i['text']}", file=sys.stderr)
+              url, info = ranked[0]
+              return url, info["text"]
+
 
           def get_headline():
+              home = fetch(TEXAGS)
+              pinned = os.environ.get("HEADLINE_URL", "").strip()
+              if not pinned and dt.datetime.now(ZoneInfo("America/New_York")).date() <= PIN_UNTIL:
+                  pinned = PIN_URL
+                  if pinned:
+                      warn(f"headline is pinned by hand through {PIN_UNTIL}")
+              if pinned and not re.match(r"https://(www\.)?texags\.com/s/\d+/", pinned):
+                  warn(f"ignoring HEADLINE_URL, not a TexAgs story: {pinned}")
+                  pinned = ""
+              url, link_text = (pinned, "") if pinned else find_lead(home)
+              title = ""
+              try:  # the article's own title is cleaner than the home page card text
+                  soup = BeautifulSoup(fetch(url), "html.parser")
+                  meta = soup.find("meta", property="og:title")
+                  title = meta.get("content", "") if meta else ""
+              except requests.RequestException as e:
+                  warn(f"article fetch failed, using link text: {e}")
+              if not title:
+                  # card text can read "Title Football 6m Title"
+                  dup = re.fullmatch(r"(.+?) [A-Za-z' ]+?(?: \d+m)? \1", link_text)
+                  title = dup[1] if dup else link_text
+              title = re.sub(r"\s*[|\-–]\s*TexAgs\s*$", "", title).strip()
+              if len(title) < 12 or "advertise" in title.lower():
+                  raise ValueError(f"implausible headline: {title!r}")
+              return title, url
+
+
+
+          # ---------- clock (patched in tests) ----------
+
+          def now_et():
+              return dt.datetime.now(EASTERN)
+
+
+          # ---------- ESPN helpers ----------
+
+          def espn_json(path):
+              error = None
+              for host in ("site.api.espn.com", "site.web.api.espn.com"):
+                  try:
+                      return json.loads(fetch(f"https://{host}{path}", tries=2))
+                  except (requests.RequestException, ValueError) as e:
+                      error = e
+              raise error
+
+
+          def valid_rank(value):
+              """A number from 1 to 25, or None. ESPN uses 99 for unranked. Never a tournament seed."""
               try:
-                  content = fetch(TEXAGS)
-                  m = re.search(r'<a[^>]+href="(/s/\d+/[^"]+)"[^>]*>\s*([^<]{25,140})\s*</a>', content)
+                  number = int(value)
+              except (TypeError, ValueError):
+                  return None
+              return number if 1 <= number <= 25 else None
+
+
+          def espn_total(team):
+              return next(i["summary"] for i in team["record"]["items"] if i.get("type") == "total")
+
+
+          # ---------- the men's varsity sports ----------
+          # kind "espn": team schedule, record and national poll rank come from ESPN.
+          # kind "sidearm": 12thman.com (official) schedule text; no national-poll source is machine-readable
+          #   for these sports, so no ranking is shown for them (nothing is guessed).
+          # "record": True only where the sport keeps an overall team win-loss record.
+          SPORTS = [
+              {"key": "football",   "emoji": "🏈", "label": "Football",           "kind": "espn", "path": "football/college-football"},
+              {"key": "basketball", "emoji": "🏀", "label": "Basketball",         "kind": "espn", "path": "basketball/mens-college-basketball"},
+              {"key": "baseball",   "emoji": "⚾", "label": "Baseball",           "kind": "espn", "path": "baseball/college-baseball"},
+              {"key": "tennis",     "emoji": "🎾", "label": "Tennis",             "kind": "sidearm", "slug": "mens-tennis", "record": True},
+              {"key": "golf",       "emoji": "⛳", "label": "Golf",               "kind": "sidearm", "slug": "mens-golf", "record": False},
+              {"key": "track",      "emoji": "🏃", "label": "Track & Field",      "kind": "sidearm", "slug": "mens-track-and-field", "record": False},
+              {"key": "swimming",   "emoji": "🏊", "label": "Swimming & Diving",  "kind": "sidearm", "slug": "mens-swimming-and-diving", "record": False},
+              {"key": "xc",         "emoji": "🏃", "label": "Cross Country",      "kind": "sidearm", "slug": "mens-cross-country", "record": False},
+          ]
+          PREVIEW_DAYS = 7      # a sport appears this many days before its first game
+          GRACE_DAYS = 3        # ...and stays this long after its last game (covers waits between postseason rounds)
+          SEASON_GAP_DAYS = 75  # a "next game" this far after the last result belongs to next season
+          MEET_WINDOW_DAYS = 21 # sidearm sports: active if an event is within this many days ahead
+
+
+          def event_state(event):
+              return (event.get("competitions") or [{}])[0].get("status", {}).get("type", {}).get("state")
+
+
+          def espn_events(cfg):
+              base = f"/apis/site/v2/sports/{cfg['path']}/teams/{TEAM_ID}/schedule"
+              events = {}
+              for suffix in ("", "?seasontype=3"):  # regular season, then postseason (bowls / tournaments)
+                  try:
+                      data = espn_json(base + suffix)
+                  except Exception:
+                      if not suffix:
+                          raise
+                      continue
+                  for e in data.get("events", []):
+                      events[e.get("id") or e["date"]] = e
+              return list(events.values())  # an empty season is a valid answer: nothing scheduled
+
+
+          def event_start(event):
+              return dt.datetime.fromisoformat(event["date"].replace("Z", "+00:00")).astimezone(EASTERN)
+
+
+          def is_active(events, now):
+              """Season-aware, not month-based. True while the team is in its season or postseason."""
+              done = [event_start(e) for e in events if event_state(e) == "post"]
+              live = [e for e in events if event_state(e) == "in"]
+              pre = sorted(event_start(e) for e in events if event_state(e) == "pre")
+              if live:
+                  return True
+              if done and now - max(done) <= dt.timedelta(days=GRACE_DAYS):
+                  return True
+              if not pre:
+                  return False
+              if not done:  # season not started: show only the week before the first game
+                  return pre[0] - now <= dt.timedelta(days=PREVIEW_DAYS)
+              gap = pre[0] - max(done)
+              return gap <= dt.timedelta(days=SEASON_GAP_DAYS) or pre[0] - now <= dt.timedelta(days=PREVIEW_DAYS)
+
+
+          def team_page(cfg, team_id):
+              return espn_json(f"/apis/site/v2/sports/{cfg['path']}/teams/{team_id}")["team"]
+
+
+          def next_event_info(cfg, events, now):
+              pre = sorted((e for e in events if event_state(e) == "pre"), key=event_start)
+              if not pre:
+                  return None
+              e = pre[0]
+              comp = e["competitions"][0]
+              start = event_start(e)
+              timed = comp.get("timeValid", e.get("timeValid", True))
+              us = next((c for c in comp.get("competitors", []) if str(c.get("team", {}).get("id")) == TEAM_ID), None)
+              them = next((c for c in comp.get("competitors", []) if c is not us), None)
+              note = ""
+              for n in comp.get("notes") or e.get("notes") or []:
+                  if n.get("headline"):
+                      note = n["headline"].strip()
+                      break
+              team = (them or {}).get("team") or {}
+              name = team.get("location") or team.get("displayName") or ""
+              if not team.get("id") or not name or name.strip().upper() in {"TBD", "TBA"}:
+                  # a tournament or event whose opponent is not decided: name the event, invent nothing
+                  label = note or (e.get("shortName") or e.get("name") or "").strip() or "Postseason"
+                  return {"label": label, "start": start.isoformat(), "timed": bool(timed)}
+              away = us and us.get("homeAway") == "away" and not comp.get("neutralSite")
+              label = f"{'at' if away else 'vs.'} {name}"
+              if note:
+                  label += f" ({note})"
+              record, rank = None, valid_rank((them.get("curatedRank") or {}).get("current"))
+              try:
+                  t = team_page(cfg, team["id"])
+                  try:
+                      record = espn_total(t)
+                  except Exception:
+                      record = None
+                  rank = rank or valid_rank(t.get("rank"))
+              except Exception as ex:
+                  warn(f"{cfg['key']}: opponent record/rank unavailable: {ex}")
+              out = {"label": label, "start": start.isoformat(), "timed": bool(timed)}
+              if record:
+                  out["record"] = record
+              if rank:
+                  out["rank"] = rank
+              return out
+
+
+          def sport_from_espn(cfg):
+              """-> None when the sport is out of season, else the row. Raises on a failed fetch."""
+              now = now_et()
+              events = espn_events(cfg)
+              if not is_active(events, now):
+                  return None
+              row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
+              team = team_page(cfg, TEAM_ID)
+              try:
+                  row["record"] = espn_total(team)
+              except Exception:
+                  pass  # omit rather than invent
+              rank = valid_rank(team.get("rank"))
+              if rank:
+                  row["rank"] = rank
+              nxt = next_event_info(cfg, events, now)
+              if nxt:
+                  row["next"] = nxt
+              return row
+
+
+          # ---------- sports without an ESPN schedule (12thman.com, best effort) ----------
+
+          MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
+
+
+          def season_year(month, today=None):
+              """Seasons run Jul-Jun: Jan-Jun belongs to the year after the one the season started in."""
+              today = today or now_et().date()
+              start = today.year if today.month >= 7 else today.year - 1
+              return start + (month < 7)
+
+
+          def parse_clock(month, day, year, clock):
+              m = re.match(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m", clock or "", re.I)
+              hour, minute = 12, 0
+              if m:
+                  hour = int(m[1]) % 12 + (12 if m[3].lower() == "p" else 0)
+                  minute = int(m[2] or 0)
+              return dt.datetime(year, month, day, hour, minute, tzinfo=CENTRAL), bool(m)
+
+
+          NOT_EVENT = re.compile(r"^(home|away|neutral|tba|tbd|h|a|n|\d{1,2}(:\d{2})?\s*[ap]\.?m\.?.*|[wlt],?\s*\d.*|\W*)$", re.I)
+
+
+          def sidearm_games(markup, today=None):
+              soup = BeautifulSoup(markup, "html.parser")
+              games = []
+              for row in soup.find_all("tr"):
+                  cells = [" ".join(c.get_text(" ").split()) for c in row.find_all(["td", "th"])]
+                  if len(cells) < 3:
+                      continue
+                  date = re.search(rf"\b({MONTHS})[a-z]*\.? (\d{{1,2}})\b", cells[0])
+                  if not date:
+                      continue
+                  month = dt.datetime.strptime(date[1], "%b").month
+                  clock = next((c for c in cells[1:3] if re.match(r"\s*\d{1,2}(:\d{2})?\s*[ap]\.?\s*m", c, re.I)), "")
+                  start, timed = parse_clock(month, int(date[2]), season_year(month, today), clock)
+                  where = next((c.lower() for c in cells[1:4] if c.lower() in ("home", "away", "neutral")), "")
+                  title = next((c for c in cells[1:] if not NOT_EVENT.match(c)), "")
+                  title = re.sub(r"^(at|vs\.?)\s+", "", title, flags=re.I).strip(" *")
+                  if not title:
+                      continue
+                  games.append({"title": title, "where": where, "start": start, "timed": timed})
+              return games
+
+
+          def sport_from_sidearm(cfg):
+              now = now_et()
+              markup = fetch(f"https://12thman.com/sports/{cfg['slug']}/schedule/text")
+              games = sidearm_games(markup, now.date())
+              if not games:
+                  raise ValueError("no schedule rows parsed")
+              day = now.date()
+              window = [g for g in games
+                        if -GRACE_DAYS <= (g["start"].date() - day).days <= MEET_WINDOW_DAYS]
+              if not window:
+                  return None  # parsed fine; nothing is going on, so the sport is out of season
+              row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
+              if cfg.get("record"):
+                  text = page_text(markup)
+                  m = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", text)
                   if m:
-                      title = html.unescape(m.group(2).strip())
-                      return title, "https://texags.com" + m.group(1)
-              except Exception:
-                  pass
-              return "Latest Story", TEXAGS
+                      row["record"] = m[1]
+              upcoming = sorted((g for g in games if g["start"].date() >= day), key=lambda g: g["start"])
+              if upcoming:
+                  g = upcoming[0]
+                  prefix = {"away": "at ", "home": "vs. ", "neutral": "vs. "}.get(g["where"], "")
+                  row["next"] = {"label": prefix + g["title"], "start": g["start"].astimezone(EASTERN).isoformat(),
+                                 "timed": g["timed"]}
+              return row
 
-          def get_record():
+
+          # ---------- put it together ----------
+
+          def load_previous(page):
+              m = re.search(r'<script type="application/json" id="live-data">(.*?)</script>', page, re.S)
               try:
-                  team = espn_json(f"{ESPN_MBB}/{TEAM_ID}")["team"]
-                  total = next(i["summary"] for i in team["record"]["items"] if i.get("type") == "total")
-                  rank = team.get("rank")
-                  suffix = f" (No. {rank})" if rank and 1 <= rank <= 25 else ""
-                  return f"🏀 Men’s {total}{suffix}"
+                  data = json.loads(m[1])
+                  return {s["key"]: s for s in data.get("sports", []) if isinstance(s, dict) and s.get("key")}
               except Exception:
-                  return "🏀 Men’s"
+                  return {}
 
-          def get_next_game():
-              try:
-                  data = espn_json(f"{ESPN_MBB}/{TEAM_ID}/schedule")
-                  now = dt.datetime.now(EASTERN)
-                  for event in data.get("events", []):
-                      comp = event["competitions"][0]
-                      if comp.get("status", {}).get("type", {}).get("state") != "pre":
-                          continue
-                      start = dt.datetime.fromisoformat(event["date"].replace("Z", "+00:00")).astimezone(EASTERN)
-                      if start <= now:
-                          continue
-                      them = next(c for c in comp["competitors"] if str(c["team"]["id"]) != TEAM_ID)
-                      opp = them["team"].get("location") or them["team"]["displayName"]
-                      try:
-                          opp_team = espn_json(f"{ESPN_MBB}/{them['team']['id']}")["team"]
-                          opp_rec = next(i["summary"] for i in opp_team["record"]["items"] if i.get("type") == "total")
-                          suffix = f" ({opp_rec})"
-                      except Exception:
-                          suffix = ""
-                      day = start.strftime("%a")
-                      clock = start.strftime("%-I:%M %p ET")
-                      return f"Next: vs {opp}{suffix} — {day} {clock}"
-              except Exception:
-                  pass
-              return "Next: TBD"
 
-          def inject(page, tag, eid, text, href=None):
-              pat = re.compile(rf'(<{tag}[^>]*id=["\']{eid}["\'][^>]*>)(.*?)(</{tag}>)', re.S | re.I)
+          def collect_sports(previous):
+              """-> (rows in SPORTS order, errors for ESPN sports, warnings for best-effort sports)."""
+              rows, errors, notes = [], [], []
+              for cfg in SPORTS:
+                  getter = sport_from_espn if cfg["kind"] == "espn" else sport_from_sidearm
+                  try:
+                      row = getter(cfg)
+                      print(f"{cfg['key']}: {'active' if row else 'out of season'}", file=sys.stderr)
+                  except Exception as e:
+                      (errors if cfg["kind"] == "espn" else notes).append(f"{cfg['key']}: {e}")
+                      warn(f"{cfg['key']}: {e}; keeping the previous row if there is one")
+                      row = previous.get(cfg["key"])
+                  if row:
+                      rows.append(row)
+              return rows, errors, notes
+
+
+          DAILY_BLOCK = re.compile(r"// ===== STATIC DAILY CONTENT.*?// ===== END STATIC DAILY CONTENT =====", re.S)
+
+
+          def inject(page, tag, element_id, text, href=None):
+              """Replace one element's contents, leaving the rest of the file byte for byte."""
+              pattern = re.compile(
+                  rf"""(<{tag}\b[^>]*\sid=["']{element_id}["'][^>]*>)(.*?)(</{tag}>)""", re.S | re.I)
+
               def repl(m):
-                  open_tag = m.group(1)
+                  opening = m[1]
                   if href:
-                      open_tag = re.sub(r'(\shref=)(["\']).*?\2', lambda x: f'{x.group(1)}"{html.escape(href)}"', open_tag)
-                      if "href=" not in open_tag:
-                          open_tag = open_tag[:-1] + f' href="{html.escape(href)}">'
-                  return open_tag + html.escape(text) + m.group(3)
-              new_page, n = pat.subn(repl, page, count=1)
-              return new_page if n else page
+                      safe = html.escape(href, quote=True)
+                      opening, n = re.subn(r"""(\shref=)(["']).*?\2""", lambda h: f'{h[1]}"{safe}"', opening)
+                      if not n:
+                          opening = f'{opening[:-1]} href="{safe}">'
+                  return opening + html.escape(text, quote=False) + m[3]
 
-          path = "index.html"
-          with open(path, encoding="utf-8") as f:
-              page = f.read()
+              page, count = pattern.subn(repl, page)
+              if count != 1:
+                  raise SystemExit(f"::error::expected one <{tag} id={element_id}>, found {count}")
+              return page
 
-          headline, hlink = get_headline()
-          record = get_record()
-          nxt = get_next_game()
 
-          page = inject(page, "a", "headline-anchor", headline, href=hlink)
-          page = inject(page, "div", "record-left", record)
-          page = inject(page, "div", "record-right", nxt)
+          def inject_live(page, rows):
+              payload = json.dumps({"updated": now_et().date().isoformat(), "sports": rows},
+                                   ensure_ascii=False).replace("</", "<\\/")
+              pattern = re.compile(r'(<script type="application/json" id="live-data">)(.*?)(</script>)', re.S)
+              page, n = pattern.subn(lambda m: m[1] + payload + m[3], page, count=1)
+              if n != 1:
+                  raise SystemExit('::error::<script id="live-data"> not found in the page')
+              return page
 
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(page)
 
-          print(json.dumps({"headline": headline, "left": record, "right": nxt}))
+          def main():
+              path = sys.argv[1] if len(sys.argv) > 1 else "index.html"
+              with open(path, encoding="utf-8", newline="") as f:
+                  page = f.read()
+              daily_before = DAILY_BLOCK.search(page)
+              if not daily_before:
+                  raise SystemExit("::error::daily content block not found; refusing to touch the page")
+
+              problems = []
+              headline = link = None
+              try:
+                  headline, link = get_headline()
+              except Exception as e:
+                  warn(f"headline: {e}")
+                  problems.append("headline")
+              rows, errors, notes = collect_sports(load_previous(page))
+              problems += errors
+
+              if headline:
+                  page = inject(page, "a", "headline-anchor", headline, href=link)
+              page = inject_live(page, rows)
+              after = DAILY_BLOCK.search(page)
+              if not after or after[0] != daily_before[0]:
+                  raise SystemExit("::error::daily content changed unexpectedly; not writing the page")
+              with open(path, "w", encoding="utf-8", newline="") as f:
+                  f.write(page)
+
+              print(json.dumps({"headline": headline, "sports": [r["key"] for r in rows],
+                                "best_effort_problems": notes}, ensure_ascii=False))
+              if problems:  # those parts keep their previous good values; fail so GitHub emails you
+                  raise SystemExit(f"::error::could not refresh: {', '.join(problems)}")
+
+
+          if __name__ == "__main__":
+              main()
           PYEOF
 
+      - name: Verify the page content is intact
+        run: |
+          set -e
+          ok=1
+          grep -q 'const DAILY = {' index.html || ok=0
+          grep -q 'id="headline-anchor"' index.html || ok=0
+          grep -q 'id="sports"' index.html || ok=0
+          grep -q 'id="live-data"' index.html || ok=0
+          dates=$(grep -oE '"2027-[0-9]{2}-[0-9]{2}":\[' index.html | sort -u | wc -l)
+          jokes=$(grep -o '"category":"Joke"' index.html | wc -l)
+          [ "$dates" = "365" ] || ok=0
+          [ "$jokes" = "48" ] || ok=0
+          python3 - <<'PYCHK' || ok=0
+          import json, re
+          page = open("index.html", encoding="utf-8").read()
+          json.loads(re.search(r'id="live-data">(.*?)</script>', page, re.S)[1])
+          PYCHK
+          if [ "$ok" != "1" ]; then
+            echo "::error::index.html looks damaged (dates: $dates of 365, jokes: $jokes of 48). Restoring the last committed copy and stopping."
+            git checkout -- index.html
+            exit 1
+          fi
+          echo "index.html OK: $dates dates, $jokes jokes"
+
       - name: Commit if changed
+        id: commit
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add index.html
-          if ! git diff --cached --quiet; then
-            git commit -m "Daily update"
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git commit -m "Daily briefing update"
             git pull --rebase
             git push
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy
+      - name: Deploy to original drop
+        if: steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         env:
           SHIP_API_KEY: ${{ secrets.SHIP_API_KEY }}
         run: |
@@ -147,4 +579,13 @@ jobs:
             -H "Authorization: Bearer ${SHIP_API_KEY}" \
             -H "Content-Type: text/html" \
             --data-binary @index.html
-          echo "Deployed"
+          echo ""
+          echo "Deploy complete"
+
+      # Turn the run red (GitHub emails you) if the headline or a football, basketball or
+      # baseball refresh failed, after the good parts have already been committed and deployed.
+      - name: Report scrape problems
+        if: steps.scrape.outcome == 'failure'
+        run: |
+          echo "::error::At least one live value could not be refreshed. Check the Scrape step log."
+          exit 1
