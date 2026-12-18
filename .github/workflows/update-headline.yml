@@ -244,9 +244,6 @@ jobs:
               {"key": "baseball",   "emoji": "⚾", "label": "Baseball",           "kind": "espn", "path": "baseball/college-baseball"},
               {"key": "tennis",     "emoji": "🎾", "label": "Tennis",             "kind": "sidearm", "slugs": ["mens-tennis"], "record": True},
               {"key": "golf",       "emoji": "⛳", "label": "Golf",               "kind": "sidearm", "slugs": ["mens-golf", "golf"], "record": False},
-              {"key": "track",      "emoji": "🏃", "label": "Track & Field",      "kind": "sidearm", "slugs": ["track-and-field", "mens-track-and-field"], "record": False},
-              {"key": "swimming",   "emoji": "🏊", "label": "Swimming & Diving",  "kind": "sidearm", "slugs": ["swimdive", "mens-swimming-and-diving"], "record": False},
-              {"key": "xc",         "emoji": "🏃", "label": "Cross Country",      "kind": "sidearm", "slugs": ["cross-country", "mens-cross-country"], "record": False},
           ]
           PREVIEW_DAYS = 7      # a sport appears this many days before its first game
           GRACE_DAYS = 3        # ...and stays this long after its last game (covers waits between postseason rounds)
@@ -391,6 +388,79 @@ jobs:
           _NOT_VIDEO = re.compile(r"stat|score|radio|audio|listen|podcast|box\s*score|recap|highlight|replay|"
                                   r"photo|ticket|preview|results|roster|archive|on demand", re.I)
           _VIDEO_TEXT = re.compile(r"live\s*(video|stream)|watch(\s+live)?|stream|playsight|broadcast", re.I)
+          SHORT_LINK_HOSTS = ("go.12thman.com",)   # the athletics site's own short-link service
+          _REDIRECT_CACHE = {}
+
+
+          def _host_path(url):
+              try:
+                  parts = urlsplit((url or "").strip())
+              except ValueError:
+                  return "", ""
+              if parts.scheme not in ("http", "https") or not parts.hostname:
+                  return "", ""
+              return parts.hostname.lower().rstrip("."), (parts.path or "").lower()
+
+
+          def _provider(host):
+              """Known live-video provider for a host or any of its subdomains: 'web.playsight.com' -> PlaySight.com."""
+              for domain, name in STREAM_PROVIDERS.items():
+                  if host == domain or host.endswith("." + domain):
+                      return domain, name
+              return None, None
+
+
+          def redirect_step(url):
+              """One bounded HTTP hop of a short link: the Location it points to, or None."""
+              r = requests.get(url, allow_redirects=False, stream=True, timeout=(5, 8), headers=HEADERS)
+              try:
+                  return urljoin(url, r.headers["Location"]) if 300 <= r.status_code < 400 and r.headers.get("Location") else None
+              finally:
+                  r.close()
+
+
+          def resolve_short_link(url, max_hops=4):
+              """Follow an official short link (go.12thman.com/...) hop by hop and return the final address.
+              Only the short-link host and known video providers are ever followed; anything else is the end."""
+              if url in _REDIRECT_CACHE:
+                  return _REDIRECT_CACHE[url]
+              final, current = url, url
+              try:
+                  for _ in range(max_hops):
+                      host, _p = _host_path(current)
+                      if host not in SHORT_LINK_HOSTS and not _provider(host)[0]:
+                          break
+                      nxt = redirect_step(current)
+                      if not nxt:
+                          break
+                      final = current = nxt
+                      if _provider(_host_path(current)[0])[0] and _host_path(current)[0] not in SHORT_LINK_HOSTS:
+                          break
+              except Exception as e:
+                  warn(f"could not resolve short link {url}: {e}")
+              _REDIRECT_CACHE[url] = final
+              return final
+
+
+          def stream_from_link(href, label=""):
+              """Provider name ('PlaySight.com') for one link, or None. Live stats, radio, recaps and
+              highlights, generic athletics pages and unknown sites never count."""
+              host, path = _host_path(href)
+              if not host or _NOT_VIDEO.search(label or "") or _NOT_VIDEO.search(path):
+                  return None
+              if host in SHORT_LINK_HOSTS:
+                  host, path = _host_path(resolve_short_link(href))
+                  if not host or _NOT_VIDEO.search(path):
+                      return None
+              domain, name = _provider(host)
+              if not name:
+                  return None
+              if domain in ("12thman.com", "youtube.com", "twitch.tv"):  # sites that also host other pages
+                  if not _VIDEO_TEXT.search(label or "") and not re.match(r"(live|stream|watch|video)\b", host):
+                      return None
+                  if domain == "12thman.com" and not re.search(r"live|watch|stream|video", host + path):
+                      return None
+              return name
 
 
           def streams_in_row(row):
@@ -399,19 +469,26 @@ jobs:
               for a in row.find_all("a", href=True):
                   label = _norm(" ".join([a.get_text(" "), a.get("title") or "", a.get("aria-label") or ""]
                                          + [i.get("alt") or "" for i in a.find_all("img")]))
-                  href = a["href"].strip()
-                  m = re.match(r"^https?://(?:[\w-]+\.)*?([\w-]+\.[a-z]{2,3})(/[^?#]*)?", href, re.I)
-                  if not m or _NOT_VIDEO.search(label) or _NOT_VIDEO.search(m[2] or ""):
-                      continue
-                  domain, path = m[1].lower(), (m[2] or "").lower()
-                  name = STREAM_PROVIDERS.get(domain)
-                  if not name:
-                      continue
-                  if domain in ("12thman.com", "youtube.com", "twitch.tv"):  # a site that also hosts other pages
-                      if not _VIDEO_TEXT.search(label) or (domain == "12thman.com" and not re.search(r"live|watch|stream|video", path)):
-                          continue
-                  if name not in found:
+                  name = stream_from_link(a["href"], label)
+                  if name and name not in found:
                       found.append(name)
+              return " / ".join(found)
+
+
+          def espn_streams(*nodes):
+              """Official live-video providers named in an ESPN event/competition (links or broadcast media)."""
+              found = []
+              for node in nodes:
+                  for link in (node or {}).get("links") or []:
+                      name = stream_from_link(link.get("href"), " ".join([link.get("text") or "", " ".join(link.get("rel") or [])]))
+                      if name and name not in found:
+                          found.append(name)
+                  for b in (node or {}).get("broadcasts") or []:
+                      media = b.get("media") or {}
+                      label = _norm(f"{media.get('shortName', '')} {media.get('name', '')}")
+                      for domain, name in STREAM_PROVIDERS.items():
+                          if domain != "12thman.com" and re.search(domain.split(".")[0], label, re.I) and name not in found:
+                              found.append(name)
               return " / ".join(found)
 
 
@@ -526,6 +603,7 @@ jobs:
                       note = n["headline"].strip()
                       break
               tv = espn_broadcasters(comp) or espn_broadcasters(e)
+              stream = espn_streams(comp, e)
               team = (them or {}).get("team") or {}
               name = team.get("location") or team.get("displayName") or ""
               if not team.get("id") or not name or name.strip().upper() in {"TBD", "TBA"}:
@@ -534,6 +612,8 @@ jobs:
                   out = {"label": label, "start": start.isoformat(), "timed": bool(timed)}
                   if tv:
                       out["tv"] = tv
+                  if stream:
+                      out["stream"] = stream
                   return out
               away = us and us.get("homeAway") == "away" and not comp.get("neutralSite")
               label = f"{'at' if away else 'vs.'} {name}"
@@ -556,6 +636,8 @@ jobs:
                   out["rank"] = rank
               if tv:
                   out["tv"] = tv
+              if stream:
+                  out["stream"] = stream
               return out
 
 
@@ -587,54 +669,64 @@ jobs:
               return row
 
 
-          # ---------- sport-specific national rankings (tennis, golf, swimming, track, cross country) ----------
+          # ---------- sport-specific national rankings (tennis and golf) ----------
           # Each sport uses its own national ranking, the same one for Texas A&M and its opponents:
-          #   swimming & diving  CSCAA Division I men's poll      (monthly post on cscaa.org)
-          #   cross country      USTFCCCA men's national coaches' poll   (ustfccca.org)
-          #   track & field      USTFCCCA men's national team TFRI       (ustfccca.org)
           #   golf               Clippd Scoreboard NCAA Division I men's team rankings
           #   tennis             ITA Division I men's team rankings
           # A ranking is shown only if the source answered AND is current (dated within max_age days, or
           # naming this season); a team that is not in the list is unranked. No seeds, conference
           # standings, recruiting ranks or individual rankings are ever read.
           RANK_SOURCES = {
-              "swimming": {"type": "wp", "host": "https://cscaa.org", "search": "Division I Poll",
-                           "title": r"division i(?![a-z])[^|]*poll", "not": r"dual|women's only",
-                           "section": r"Division I\s+Men", "max_age": 50, "max_rank": 25},
-              "xc":       {"type": "wp", "host": "https://www.ustfccca.org", "search": "Men's Cross Country National Coaches' Poll",
-                           "title": r"(?<![a-z])men.s cross country national coaches.{0,3} poll", "not": r"regional",
-                           "max_age": 45, "max_rank": 25},
-              "track":    {"type": "wp", "host": "https://www.ustfccca.org", "search": "Men's Track & Field National TFRI",
-                           "title": r"(?<![a-z])men.s (?:indoor|outdoor) track.{0,25}(?:tfri|rating index)", "not": r"regional|event\s*squad",
-                           "max_age": 21, "max_rank": 25},
               "golf":     {"type": "page", "urls": ["https://scoreboard.clippd.com/rankings/leaderboard?rankingType=Team&gender=Men&division=NCAA+Division+I"],
+                           # the leaderboard may be built by JavaScript; A&M's own team page is server-rendered
+                           "team_page": "https://scoreboard.clippd.com/teams/3688",
                            "max_age": 45, "max_rank": 50},
               "tennis":   {"type": "page", "urls": ["https://colleges.wearecollegetennis.com/rankings?type=national&gender=M&divisionType=DIV1&matchFormat=TEAM&season={season}"],
                            "max_age": 45, "max_rank": 25},
           }
-          _ALIASES = {"ole miss": "mississippi", "usc": "southern california", "unc": "north carolina",
-                      "lsu": "louisiana state", "tcu": "texas christian", "smu": "southern methodist",
-                      "ucf": "central florida", "utsa": "texas san antonio", "uconn": "connecticut",
-                      "pitt": "pittsburgh", "byu": "brigham young", "unlv": "nevada las vegas",
-                      "miami fl": "miami", "miami (fl)": "miami", "texas aandm": "texas aandm"}
           _RANKS = {}
           RANK_PROBLEMS = []   # ranking sources that could not be read this run
-          PREVIOUS, PREVIOUS_FRESH = {}, False   # last page's sport rows, and whether they are recent
+          PREVIOUS = {}   # last page's sport rows
+          RANK_KEEP_DAYS = 21   # a retained ranking is dropped once its source was last read this long ago
 
 
           class RankSourceError(Exception):
               pass
 
 
+          _MASCOTS = ("aggies|tigers|seminoles|gators|longhorns|razorbacks|bulldogs|crimson tide|volunteers|wildcats|rebels|gamecocks|"
+                      "bears|sooners|cowboys|red raiders|horned frogs|mustangs|jayhawks|cardinals|hurricanes|yellow jackets|"
+                      "tar heels|blue devils|demon deacons|wolfpack|cavaliers|hokies|orange|panthers|eagles|bruins|trojans|"
+                      "ducks|beavers|cougars|huskies|utes|buffaloes|sun devils|golden bears|cardinal|spartans|wolverines|"
+                      "buckeyes|hawkeyes|badgers|gophers|cornhuskers|boilermakers|hoosiers|fighting illini|illini|nittany lions|"
+                      "terrapins|scarlet knights|lions|owls|rams|roadrunners|miners|knights|bearcats|musketeers|friars|hoyas|"
+                      "red storm|blue jays|commodores|mean green|lobos|aztecs|rainbow warriors|zips|bobcats|golden eagles")
+          _ALIASES = {"ole miss": "mississippi", "usc": "southern california", "unc": "north carolina",
+                      "lsu": "louisiana state", "tcu": "texas christian", "smu": "southern methodist",
+                      "ucf": "central florida", "utsa": "texas san antonio", "uconn": "connecticut",
+                      "pitt": "pittsburgh", "byu": "brigham young", "unlv": "nevada las vegas",
+                      "miami fl": "miami", "miami florida": "miami", "nc state": "north carolina state",
+                      "tamu": "texas a and m", "texas am": "texas a and m"}
+
+
           def norm_team(name):
-              """'Florida St.' / 'Florida State University' -> 'florida state'; Texas A&M -> 'texas aandm'."""
-              t = _norm(name).lower().replace("&", "aand")
+              """One key per university: 'Florida St.', 'Florida State University' and 'Florida State
+              Seminoles' -> 'florida state'; 'Texas A&M' / 'Texas A&M Aggies' -> 'texas a and m'.
+              Distinct schools stay distinct ('Florida A&M', 'Texas A&M-Corpus Christi')."""
+              t = _norm(name).lower()
+              t = re.sub(r"\((?:oh|ohio)\)", " ohio", t)             # Miami (OH) is not Miami
               t = re.sub(r"\(.*?\)|\[.*?\]|#\d+", " ", t)
-              t = re.sub(r"\buniversity\b|\buniv\b\.?|\bthe\b", " ", t)
-              t = re.sub(r"\bst\b\.?", "state", t)
+              t = t.replace("&", " and ")
+              t = re.sub(r"\bst\.?\s*$", " state", t)               # 'Florida St.'
+              t = re.sub(r"^st\.?\s+", "saint ", t)                  # 'St. John's'
               t = re.sub(r"[^a-z0-9 ]", " ", t)
+              t = re.sub(r"\buniversity\b|\bthe\b|\bof\b", " ", t)
               t = _norm(t)
-              return _ALIASES.get(t, t)
+              t = _ALIASES.get(t, t)
+              stripped = re.sub(rf"\s+(?:{_MASCOTS})$", "", t)       # trailing nickname
+              if stripped and stripped != t:
+                  t = _ALIASES.get(stripped, stripped)
+              return t
 
 
           def _text_date(text, now):
@@ -749,29 +841,6 @@ jobs:
           def _load_rank_table(key, now):
               src = RANK_SOURCES[key]
               attempts = []
-              if src["type"] == "wp":
-                  url = (f"{src['host']}/wp-json/wp/v2/posts?per_page=20&orderby=date&order=desc"
-                         f"&search={requests.utils.quote(src['search'])}&_fields=date,link,title,content")
-                  try:
-                      posts = json.loads(fetch(url, tries=2))
-                  except Exception as e:
-                      raise RankSourceError(f"{src['host']} posts unavailable ({e})")
-                  for post in posts:
-                      title = BeautifulSoup((post.get("title") or {}).get("rendered", ""), "html.parser").get_text(" ")
-                      if not re.search(src["title"], title, re.I) or re.search(src["not"], title, re.I):
-                          continue
-                      try:
-                          posted = dt.datetime.fromisoformat(post["date"]).date()
-                      except (KeyError, ValueError):
-                          continue
-                      if (now.date() - posted).days > src["max_age"]:
-                          raise RankSourceError(f"newest poll '{title.strip()}' is dated {posted}, too old to call current")
-                      html = (post.get("content") or {}).get("rendered", "")
-                      table = ranks_from_html(html, src["max_rank"], src.get("section"))
-                      if len(table) >= 8:
-                          return table
-                      attempts.append(f"{title.strip()}: no ranking table found")
-                  raise RankSourceError("no current poll post found" + (f" ({'; '.join(attempts)})" if attempts else ""))
               for url in src["urls"]:
                   url = url.replace("{season}", season_label(now.date()))
                   try:
@@ -787,10 +856,28 @@ jobs:
                   when = _text_date(text + " " + markup, now)   # visible dates plus dates inside embedded JSON
                   season_ok = re.search(rf"\b{season_label(now.date())}\b|\b{season_label(now.date())[:4]}\b.{{0,3}}{season_label(now.date())[5:]}", text)
                   if when and (now.date() - when).days > src["max_age"]:
-                      raise RankSourceError(f"ranking page is dated {when}, too old to call current")
+                      attempts.append(f"ranking page is dated {when}, too old to call current")
+                      continue
                   if not when and not season_ok:
-                      raise RankSourceError("ranking page shows no date or season, so it cannot be shown as current")
+                      attempts.append("ranking page shows no date or season, so it cannot be shown as current")
+                      continue
                   return table
+              if src.get("team_page"):
+                  try:
+                      markup = fetch(src["team_page"], tries=2)
+                  except requests.RequestException as e:
+                      raise RankSourceError("; ".join(attempts + [str(_http_status(e) or type(e).__name__)]))
+                  text = " ".join(BeautifulSoup(markup, "html.parser").get_text(" ").split())
+                  rank = re.search(r"National\s+Rank\W{0,6}#?\s*(\d{1,3})\b", text, re.I)
+                  upd = re.search(r"Last\s+updated:?\s*(" + MONTHS + r")[a-z]*\.?\s+(\d{1,2}),?\s+(20\d\d)", text, re.I)
+                  if not rank or not upd:
+                      raise RankSourceError("; ".join(attempts + ["team page shows no national rank or update date"]))
+                  when = _text_date(upd[0], now)
+                  if not when or (now.date() - when).days > src["max_age"]:
+                      raise RankSourceError(f"team page last updated {when}, too old to call current")
+                  if not 1 <= int(rank[1]) <= src["max_rank"]:
+                      return {}
+                  return {norm_team("Texas A&M"): int(rank[1])}
               raise RankSourceError("; ".join(attempts) or "no source answered")
 
 
@@ -1047,6 +1134,8 @@ jobs:
                                     or CITY_STATE.search(" " + x)]
                       # the event/opponent is the first piece that is not Texas A&M, a marker or a venue
                       raw = keep[0] if keep else cells[ti]
+                      m_rec = re.search(r"\((\d{1,2})-(\d{1,2})(?:-\d{1,2})?(?:,[^)]*)?\)", raw)   # "(12-3)" shown beside an opponent
+                      opp_record = f"{m_rec[1]}-{m_rec[2]}" if m_rec else ""
                       title, w2 = _tidy_text(raw, locations)
                       if not title:  # the venue's city was also the opponent ("at Auburn", Auburn): keep the name
                           title, w2 = _tidy_text(raw)
@@ -1067,7 +1156,8 @@ jobs:
                           continue  # the page lists every game twice (list view and table view)
                       seen.add(key)
                       games.append({"title": title, "where": where, "start": start, "end": end, "timed": timed,
-                                    "tv": broadcasters(_row_strings(row)), "stream": streams_in_row(row)})
+                                    "tv": broadcasters(_row_strings(row)), "stream": streams_in_row(row),
+                                    "opp_record": opp_record})
               if not games:
                   games = _games_from_jsonld(soup, today)
               return games
@@ -1173,11 +1263,16 @@ jobs:
                       mine = ranked("Texas A&M")
                       if mine:
                           row["rank"] = mine
+                          row["rank_as_of"] = day.isoformat()   # when this ranking was last read from its source
                   except RankSourceError as e:
                       RANK_PROBLEMS.append(f"{cfg['key']} rankings: {e}")
                       prev = PREVIOUS.get(cfg["key"]) or {}
-                      if prev.get("rank") and PREVIOUS_FRESH:  # last known rank, only while it is recent
-                          row["rank"] = prev["rank"]
+                      try:  # keep the last known rank only while the SOURCE was read recently, never reset by other updates
+                          age = (day - dt.date.fromisoformat(prev.get("rank_as_of") or "")).days
+                      except ValueError:
+                          age = None
+                      if prev.get("rank") and age is not None and 0 <= age <= RANK_KEEP_DAYS:
+                          row["rank"], row["rank_as_of"] = prev["rank"], prev["rank_as_of"]
               current = [g for g in games if g["end"].date() >= day]
               if current:
                   g = min(current, key=lambda g: (max(g["start"].date(), day), g["start"]))
@@ -1205,6 +1300,8 @@ jobs:
                       ranks = [ranked(n) for n in opps]
                       if len(opps) == 1:
                           nxt["label"] = prefix + opps[0]
+                          if g.get("opp_record"):   # only when the official schedule itself shows the opponent's record
+                              nxt["record"] = g["opp_record"]
                           if ranks[0]:
                               nxt["rank"] = ranks[0]
                       else:
@@ -1321,13 +1418,6 @@ jobs:
               except Exception as e:
                   warn(f"headline: {e}")
                   problems.append("headline")
-              global PREVIOUS_FRESH
-              try:
-                  last = dt.date.fromisoformat(json.loads(re.search(
-                      r'<script type="application/json" id="live-data">(.*?)</script>', page, re.S)[1]).get("updated") or "")
-                  PREVIOUS_FRESH = 0 <= (now_et().date() - last).days <= 21   # a kept ranking must be recent
-              except Exception:
-                  PREVIOUS_FRESH = False
               rows, failures, status = collect_sports(load_previous(page))
               problems += failures
 
