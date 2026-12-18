@@ -6,9 +6,9 @@ name: Daily briefing update
 # safety net, because GitHub can delay scheduled runs. Nothing is committed or deployed
 # unless the page actually changed.
 #
-# One-time setup (repo > Settings > Secrets and variables > Actions):
-#   Secret   SHIP_TOKEN   your Ship API key or deploy token
-#   Variable SHIP_DOMAIN  the stable address your QR code points to (see note at the bottom)
+# Setup: uses the SHIP_API_KEY secret you already have (repo > Settings > Secrets and
+# variables > Actions). It deploys to the named drop glory-brie-ahzlh, so the QR-code
+# address https://ship.page/glory-brie-ahzlh does not change.
 
 on:
   schedule:
@@ -114,23 +114,59 @@ jobs:
 
           # ---------- headline ----------
 
+          LEAD_HINT = re.compile(r"hero|featured|lead|top-?stor|main-?stor|headline|jumbo|slider|carousel|splash|banner", re.I)
+          SIDE_HINT = re.compile(r"nav|menu|footer|sidebar|aside|popular|trending|recruit|podcast|premium|promo|"
+                                 r"widget|related|comment|forum|ticker|score", re.I)
+
+
+          def lead_score(a):
+              """Higher = more likely the main story. Uses where the link sits, not just its order."""
+              score = 0
+              node = a
+              while node is not None and getattr(node, "name", None):
+                  label = " ".join(node.get("class", [])) + " " + (node.get("id") or "")
+                  if node.name in ("nav", "footer", "aside", "header") or SIDE_HINT.search(label):
+                      score -= 6
+                  elif LEAD_HINT.search(label):
+                      score += 6
+                  if node.name in ("h1", "h2"):
+                      score += 4
+                  elif node.name == "h3":
+                      score += 2
+                  node = node.parent
+              if a.find("img") or (a.parent and a.parent.find("img")):
+                  score += 2  # lead stories carry the big photo
+              words = len(a.get_text(" ").split())
+              score += 2 if words >= 5 else (-2 if words <= 1 else 0)  # real headlines are sentences
+              return score
+
+
           def find_lead(markup):
-              """First link on the home page that looks like a story: /s/<id>/<three-or-more-words>."""
+              """Pick the home-page story link that looks most like the lead: /s/<id>/<three-or-more-words>.
+              Links are scored by position in the page's structure (hero/featured block, heading tags,
+              a photo, not nav/sidebar/footer); page order only breaks ties."""
               soup = BeautifulSoup(markup, "html.parser")
-              stories = {}  # url -> link text, in page-code order
-              for a in soup.find_all("a", href=True):
+              stories = {}  # url -> {"text", "score", "order"}
+              for order, a in enumerate(soup.find_all("a", href=True)):
                   url = urljoin(TEXAGS, a["href"])
                   parts = urlsplit(url)
                   m = re.fullmatch(r"/s/(\d+)/([a-z0-9-]+)/?", parts.path)
-                  if (parts.netloc.removeprefix("www.") == "texags.com" and m
+                  if not (parts.netloc.removeprefix("www.") == "texags.com" and m
                           and m[1] not in NOT_STORIES and len(m[2].split("-")) >= 3):
-                      # A card can link twice (image, then title); keep the first non-empty text.
-                      stories[url] = stories.get(url) or " ".join(a.get_text(" ").split())
+                      continue
+                  text = " ".join(a.get_text(" ").split())
+                  score = lead_score(a)
+                  info = stories.setdefault(url, {"text": "", "score": score, "order": order})
+                  # A card can link twice (image, then title): keep the first text and the best score.
+                  info["text"] = info["text"] or text
+                  info["score"] = max(info["score"], score)
               if not stories:
                   raise ValueError("no story link found on TexAgs home page")
-              for n, (url, text) in enumerate(list(stories.items())[:8], 1):
-                  print(f"headline candidate {n}: {url} | {text}", file=sys.stderr)
-              return next(iter(stories.items()))
+              ranked = sorted(stories.items(), key=lambda kv: (-kv[1]["score"], kv[1]["order"]))
+              for n, (url, i) in enumerate(ranked[:8], 1):
+                  print(f"headline candidate {n} (score {i['score']}, order {i['order']}): {url} | {i['text']}", file=sys.stderr)
+              url, info = ranked[0]
+              return url, info["text"]
 
 
           def get_headline():
@@ -208,9 +244,15 @@ jobs:
               if not m:
                   raise ValueError("record box not found")
               record = {"overall": m[1], "conf": m[2]}
-              ap = re.search(r"\b(\d{1,2}|UR)\s*\(\s*AP\s*\)", text[m.end():m.end() + 100])
-              if ap:  # "UR" means unranked, which is an answer too
-                  record["rank"] = None if ap[1] == "UR" else int(ap[1])
+              # National poll ranking only (AP, else Coaches). Never a tournament seed.
+              tail = text[m.end():m.end() + 160]
+              polls = {}
+              for poll in ("AP", "Coaches"):
+                  hit = re.search(r"\b(\d{1,2}|UR)\s*\(\s*" + poll + r"\s*\)", tail)
+                  if hit:  # "UR" means unranked, which is an answer too
+                      polls[poll] = None if hit[1] == "UR" else valid_rank(hit[1])
+              if polls:
+                  record["rank"] = polls.get("AP") or polls.get("Coaches")
               return record
 
 
@@ -238,7 +280,7 @@ jobs:
 
           # ---------- next game ----------
           # Each source returns {"opp", "at" ("vs"/"at"), "start" (aware datetime),
-          # "timed" (False when the tip time is TBD), "opp_id" (ESPN id or None), "rank" (opponent rank/seed or None)}.
+          # "timed" (False when the tip time is TBD), "opp_id" (ESPN id or None), "rank" (opponent AP/Coaches poll rank or None, never a seed)}.
 
           def upcoming(games):
               now = dt.datetime.now(EASTERN)
@@ -341,7 +383,10 @@ jobs:
                       continue
                   away, home, venue = names
                   month = int(when[1])
-                  year = today.year + (month < today.month - 6)
+                  # Seasons run Jul-Jun. Jan-Jun games belong to the calendar year after the one the season
+                  # started in, so a January game seen in July is next year (not this one).
+                  season_start = today.year if today.month >= 7 else today.year - 1
+                  year = season_start + (month < 7)
                   start, timed = parse_clock(month, int(when[2]), year, when[3])
                   is_road = away == "Texas A&M"
                   games.append({"opp": home if is_road else away, "rank": teams[1 if is_road else 0][1],
@@ -473,19 +518,35 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy to Ship
+      # Same drop, same URL: a named drop on ship.page keeps https://ship.page/glory-brie-ahzlh
+      # when redeployed with the same name. Uses your existing SHIP_API_KEY secret.
+      - name: Deploy to ship.page
         if: steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         env:
-          SHIP_TOKEN: ${{ secrets.SHIP_TOKEN }}
-          SHIP_DOMAIN: ${{ vars.SHIP_DOMAIN }}
+          SHIP_API_KEY: ${{ secrets.SHIP_API_KEY }}
+          DROP_NAME: glory-brie-ahzlh
         run: |
-          if [ -z "$SHIP_TOKEN" ] || [ -z "$SHIP_DOMAIN" ]; then
-            echo "::error::Set the SHIP_TOKEN secret and SHIP_DOMAIN variable, or the QR-code address would change on deploy."
+          if [ -z "$SHIP_API_KEY" ]; then
+            echo "::error::SHIP_API_KEY secret is not set."
             exit 1
           fi
-          mkdir _site
-          rsync -a --exclude .git --exclude .github --exclude _site ./ _site/
-          npx -y @shipstatic/ship ./_site --domain "$SHIP_DOMAIN"
+          rm -f site.zip
+          zip -qr site.zip . -x '.git/*' -x '.github/*' -x 'site.zip'
+          code=$(curl -sS -o resp.json -w '%{http_code}' -X POST \
+            "https://ship.page/deploy?name=${DROP_NAME}" \
+            -H "Authorization: Bearer ${SHIP_API_KEY}" \
+            -H "Content-Type: application/zip" \
+            --data-binary @site.zip)
+          cat resp.json; echo
+          if [ "$code" != "200" ]; then
+            echo "::error::ship.page deploy failed with HTTP $code"
+            exit 1
+          fi
+          # Refuse to call it a success if the QR-code address did not come back.
+          if ! grep -q "ship.page/${DROP_NAME}" resp.json; then
+            echo "::error::Deployed, but not to https://ship.page/${DROP_NAME}. Check resp.json above."
+            exit 1
+          fi
 
       # Turn the run red (GitHub emails you) if any scrape source failed,
       # after the good parts have already been committed and deployed.
@@ -494,8 +555,3 @@ jobs:
         run: |
           echo "::error::At least one live value could not be refreshed. Check the Scrape step log."
           exit 1
-
-# NOTE on the address: Ship creates a new deployment (a new random name) on every upload.
-# The address stays fixed only if it is a domain pointed at the latest deployment, which
-# the --domain flag above does on every deploy. Link your QR-code address as a domain once
-# (npx @shipstatic/ship domains set <name> <deployment>), then store it in SHIP_DOMAIN.
