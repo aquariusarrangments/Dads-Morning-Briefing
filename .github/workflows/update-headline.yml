@@ -299,9 +299,9 @@ jobs:
               if not pre:
                   return False
               if not done:  # season not started: show only the week before the first game
-                  return pre[0] - now <= dt.timedelta(days=PREVIEW_DAYS)
+                  return (pre[0].date() - now.date()).days <= PREVIEW_DAYS   # by calendar day
               gap = pre[0] - max(done)
-              return gap <= dt.timedelta(days=SEASON_GAP_DAYS) or pre[0] - now <= dt.timedelta(days=PREVIEW_DAYS)
+              return gap <= dt.timedelta(days=SEASON_GAP_DAYS) or (pre[0].date() - now.date()).days <= PREVIEW_DAYS
 
 
           # ---------- television / streaming ----------
@@ -501,6 +501,8 @@ jobs:
                           "basketball/mens-college-basketball": "mens-college-basketball",
                           "baseball/college-baseball": "college-baseball"}
           _POLLS = {}
+          _POLL_STALE = set()
+          _POLL_DATE = {}   # sport path -> date the poll was published (None when the feed does not say)
 
 
           def _poll_priority(poll):
@@ -553,6 +555,20 @@ jobs:
               return {}
 
 
+          POLL_MAX_AGE = 120   # a poll published longer ago than this is last season's, never "current"
+
+
+          def _poll_date(poll):
+              """Publication date of an ESPN poll object, or None when it does not say."""
+              for k in ("date", "lastUpdated", "occurrence"):
+                  v = poll.get(k)
+                  if isinstance(v, dict):
+                      v = v.get("date") or v.get("lastUpdated")
+                  if isinstance(v, str) and re.match(r"20\d\d-\d\d-\d\d", v):
+                      return v[:10]
+              return None
+
+
           def poll_ranks(cfg):
               """-> {team id: rank 1-25} for the sport's national poll, or {} if no source answered."""
               if cfg["path"] in _POLLS:
@@ -563,6 +579,7 @@ jobs:
                   for poll in sorted(data.get("rankings") or [], key=_poll_priority):
                       ranks = _ranks_from(poll.get("ranks"))
                       if ranks:
+                          _POLL_DATE[cfg["path"]] = _poll_date(poll)
                           break
               except Exception as e:
                   warn(f"{cfg['key']}: ESPN rankings feed unavailable ({e}); trying the rankings page")
@@ -571,6 +588,15 @@ jobs:
                       ranks = _poll_from_web(cfg)
                   except Exception as e:
                       warn(f"{cfg['key']}: ESPN rankings page unavailable ({e})")
+              pub = _POLL_DATE.get(cfg["path"])
+              if ranks and pub:
+                  try:
+                      if (now_et().date() - dt.date.fromisoformat(pub)).days > POLL_MAX_AGE:
+                          warn(f"{cfg['key']}: poll is dated {pub}, too old to call current; ignoring it")
+                          ranks = {}
+                          _POLL_STALE.add(cfg["path"])
+                  except ValueError:
+                      pass
               _POLLS[cfg["path"]] = ranks
               return ranks
 
@@ -580,7 +606,7 @@ jobs:
               ranks = poll_ranks(cfg)
               if ranks:
                   return ranks.get(str(team_id))
-              return valid_rank(curated) or valid_rank((page or {}).get("rank"))
+              return None   # no national poll could be read: never fall back to team-page or per-game ranks
 
 
           def team_page(cfg, team_id):
@@ -663,6 +689,28 @@ jobs:
               rank = rank_of(cfg, TEAM_ID, curated, team)
               if rank:
                   row["rank"] = rank
+                  row["rank_as_of"] = now.date().isoformat()
+                  pub = _POLL_DATE.get(cfg["path"])
+                  if pub:
+                      row["rank_published"] = pub
+              elif not poll_ranks(cfg) and cfg["path"] not in _POLL_STALE:
+                  # no poll could be read at all: keep the last verified rank only while it is recent
+                  prev = PREVIOUS.get(cfg["key"]) or {}
+                  try:
+                      age = (now.date() - dt.date.fromisoformat(prev.get("rank_as_of") or "")).days
+                  except ValueError:
+                      age = None
+                  try:
+                      pub_age = (now.date() - dt.date.fromisoformat(prev.get("rank_published") or "")).days
+                  except ValueError:
+                      pub_age = None
+                  if (prev.get("rank") and age is not None and 0 <= age <= RANK_KEEP_DAYS
+                          and (pub_age is None or 0 <= pub_age <= RANK_KEEP_PUBLISHED_DAYS)):
+                      row["rank"], row["rank_as_of"] = prev["rank"], prev["rank_as_of"]
+                      if prev.get("rank_published"):
+                          row["rank_published"] = prev["rank_published"]
+                  else:
+                      RANK_PROBLEMS.append(f"{cfg['key']} rankings: no national poll could be read")
               nxt = next_event_info(cfg, events, now)
               if nxt:
                   row["next"] = nxt
@@ -685,9 +733,13 @@ jobs:
                            "max_age": 45, "max_rank": 25},
           }
           _RANKS = {}
+          _PUBLISHED = {}   # ranking key -> date the poll/ranking was published (not when we fetched it)
           RANK_PROBLEMS = []   # ranking sources that could not be read this run
           PREVIOUS = {}   # last page's sport rows
-          RANK_KEEP_DAYS = 21   # a retained ranking is dropped once its source was last read this long ago
+          RANK_KEEP_DAYS = 21   # (see below)
+          RANK_KEEP_PUBLISHED_DAYS = 60   # ...and, when known, published no longer ago than this
+          RETAIN_ROW_DAYS = 7   # a whole sport row kept after a failed refresh is dropped once its data is this old
+          ALLOWED_KEYS = ("football", "basketball", "baseball", "tennis", "golf")   # a retained ranking is dropped once its source was last read this long ago
 
 
           class RankSourceError(Exception):
@@ -861,6 +913,7 @@ jobs:
                   if not when and not season_ok:
                       attempts.append("ranking page shows no date or season, so it cannot be shown as current")
                       continue
+                  _PUBLISHED[key] = when.isoformat() if when else None
                   return table
               if src.get("team_page"):
                   try:
@@ -875,6 +928,7 @@ jobs:
                   when = _text_date(upd[0], now)
                   if not when or (now.date() - when).days > src["max_age"]:
                       raise RankSourceError(f"team page last updated {when}, too old to call current")
+                  _PUBLISHED[key] = when.isoformat()
                   if not 1 <= int(rank[1]) <= src["max_rank"]:
                       return {}
                   return {norm_team("Texas A&M"): int(rank[1])}
@@ -1155,7 +1209,8 @@ jobs:
                       if key in seen:
                           continue  # the page lists every game twice (list view and table view)
                       seen.add(key)
-                      games.append({"title": title, "where": where, "start": start, "end": end, "timed": timed,
+                      result = next((c for c in cells if re.match(r"^[WL],?\s*\d", c)), "")
+                      games.append({"title": title, "where": where, "start": start, "end": end, "timed": timed, "result": result,
                                     "tv": broadcasters(_row_strings(row)), "stream": streams_in_row(row),
                                     "opp_record": opp_record})
               if not games:
@@ -1217,26 +1272,46 @@ jobs:
               raise ValueError("no usable schedule page (" + "; ".join(problems[:4]) + ")")
 
 
-          def dual_record(markup):
-              """W-L counted from the official results column (rows reading 'W, 5-2' / 'L, 3-4'),
-              men's team duals only. None when no result is posted."""
-              soup = BeautifulSoup(markup, "html.parser")
-              wins = losses = 0
-              seen = set()
-              for row in soup.find_all("tr"):
-                  cells = _cells(row)
-                  if not cells or not DATE_RE.search(" ".join(cells[:2])) or not is_mens_event(" ".join(cells)):
-                      continue
-                  text = " ".join(cells)
-                  if NONCOLLEGIATE_RE.search(text) or NOT_VARSITY_RE.search(text):
-                      continue
-                  m = next((re.match(r"^([WL]),?\s*\d", c) for c in cells if re.match(r"^([WL]),?\s*\d", c)), None)
-                  key = " ".join(cells)
-                  if m and key not in seen:
-                      seen.add(key)
-                      wins += m[1] == "W"
-                      losses += m[1] == "L"
+          def dual_record(games, day):
+              """Team dual-match W-L counted from the official schedule's results ('W, 5-2' / 'L, 3-4') for
+              head-to-head matches only (never tournament or individual results). None when no dual has
+              a result: a 0-0 is never derived or assumed."""
+              duals = [g for g in games if not EVENT_WORDS.search(g["title"])]
+              wins = sum(1 for g in duals if g.get("result", "").startswith("W"))
+              losses = sum(1 for g in duals if g.get("result", "").startswith("L"))
               return f"{wins}-{losses}" if wins + losses else None
+
+
+          # ---------- Intercollegiate Tennis Association team records ----------
+          # colleges.wearecollegetennis.com/<TeamSlug>/Team shows each team's current-season dual-match
+          # record. Only teams whose ITA address has been confirmed are looked up; a page is trusted only
+          # if it names the current season, and singles/doubles figures are never read.
+          ITA_TEAM_SLUGS = {"texas a and m": "TexasAMUniversityM", "texas san antonio": "UnivOfTexasSanAntonioM"}
+          _ITA_CACHE = {}
+
+
+          def parse_ita_record(markup, now):
+              text = " ".join(BeautifulSoup(markup, "html.parser").get_text(" ").split())
+              start = int(season_label(now.date())[:4])
+              if not re.search(rf"\b{start}\s*[-\u2013/]\s*(?:{start + 1}|{str(start + 1)[2:]})\b", text):
+                  return None  # no current-season label: could be last season's figures
+              m = re.search(r"(?:dual[\s-]*match(?:es)?(?:\s+record)?|dual\s+record|team\s+record)\W{0,12}(\d{1,2})\s*[-\u2013]\s*(\d{1,2})\b",
+                            text, re.I)
+              return f"{m[1]}-{m[2]}" if m else None
+
+
+          def ita_record(team_name, now=None):
+              now = now or now_et()
+              slug = ITA_TEAM_SLUGS.get(norm_team(team_name))
+              if not slug:
+                  return None
+              if slug not in _ITA_CACHE:
+                  try:
+                      _ITA_CACHE[slug] = parse_ita_record(fetch(f"https://colleges.wearecollegetennis.com/{slug}/Team", tries=2), now)
+                  except Exception as e:
+                      warn(f"ITA record for {team_name} unavailable: {e}")
+                      _ITA_CACHE[slug] = None
+              return _ITA_CACHE[slug]
 
 
           def sport_from_sidearm(cfg):
@@ -1246,14 +1321,13 @@ jobs:
               if not sidearm_active(games, day):
                   return None  # a valid schedule, but the season has not started or is over
               row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
-              if cfg.get("record"):
-                  m = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", page_text(markup))
-                  if m:
-                      row["record"] = m[1]
-                  else:
-                      row_rec = dual_record(markup)
-                      if row_rec:
-                          row["record"] = row_rec
+              if cfg.get("record"):  # tennis: ITA team page, else the school's "Overall" line, else counted official results
+                  rec = ita_record("Texas A&M", now)
+                  if not rec:
+                      m = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", page_text(markup))
+                      rec = m[1] if m else dual_record(games, day)
+                  if rec:
+                      row["record"] = rec
               # Texas A&M's own national ranking in this sport's poll
               ranked = lambda name: None
               if cfg["key"] in RANK_SOURCES:
@@ -1264,6 +1338,8 @@ jobs:
                       if mine:
                           row["rank"] = mine
                           row["rank_as_of"] = day.isoformat()   # when this ranking was last read from its source
+                          if _PUBLISHED.get(cfg["key"]):
+                              row["rank_published"] = _PUBLISHED[cfg["key"]]   # when the source published it
                   except RankSourceError as e:
                       RANK_PROBLEMS.append(f"{cfg['key']} rankings: {e}")
                       prev = PREVIOUS.get(cfg["key"]) or {}
@@ -1271,8 +1347,15 @@ jobs:
                           age = (day - dt.date.fromisoformat(prev.get("rank_as_of") or "")).days
                       except ValueError:
                           age = None
-                      if prev.get("rank") and age is not None and 0 <= age <= RANK_KEEP_DAYS:
+                      try:
+                          pub_age = (day - dt.date.fromisoformat(prev.get("rank_published") or "")).days
+                      except ValueError:
+                          pub_age = None   # unknown: the retrieval limit alone applies
+                      if (prev.get("rank") and age is not None and 0 <= age <= RANK_KEEP_DAYS
+                              and (pub_age is None or 0 <= pub_age <= RANK_KEEP_PUBLISHED_DAYS)):
                           row["rank"], row["rank_as_of"] = prev["rank"], prev["rank_as_of"]
+                          if prev.get("rank_published"):
+                              row["rank_published"] = prev["rank_published"]
               current = [g for g in games if g["end"].date() >= day]
               if current:
                   g = min(current, key=lambda g: (max(g["start"].date(), day), g["start"]))
@@ -1300,8 +1383,9 @@ jobs:
                       ranks = [ranked(n) for n in opps]
                       if len(opps) == 1:
                           nxt["label"] = prefix + opps[0]
-                          if g.get("opp_record"):   # only when the official schedule itself shows the opponent's record
-                              nxt["record"] = g["opp_record"]
+                          opp_rec = g.get("opp_record") or (ita_record(opps[0], now) if cfg.get("record") else None)
+                          if opp_rec:   # official schedule or the ITA team page, never guessed
+                              nxt["record"] = opp_rec
                           if ranks[0]:
                               nxt["rank"] = ranks[0]
                       else:
@@ -1322,7 +1406,15 @@ jobs:
               m = re.search(r'<script type="application/json" id="live-data">(.*?)</script>', page, re.S)
               try:
                   data = json.loads(m[1])
-                  return {s["key"]: s for s in data.get("sports", []) if isinstance(s, dict) and s.get("key")}
+                  legacy = data.get("updated")   # rows written before row-level dates inherit the page's date once
+                  out = {}
+                  for s in data.get("sports", []):
+                      if not isinstance(s, dict) or s.get("key") not in ALLOWED_KEYS:
+                          continue   # a removed sport is never carried forward
+                      if not s.get("as_of") and legacy:
+                          s["as_of"] = legacy
+                      out[s["key"]] = s
+                  return out
               except Exception:
                   return {}
 
@@ -1332,6 +1424,10 @@ jobs:
               A sport that is simply out of season is not a failure. A sport whose source could not be
               read keeps its previous row and is reported as a failure."""
               _POLLS.clear()
+              _ITA_CACHE.clear()
+              _POLL_DATE.clear()
+              _POLL_STALE.clear()
+              _PUBLISHED.clear()
               _RANKS.clear()
               RANK_PROBLEMS.clear()
               PREVIOUS.clear()
@@ -1342,10 +1438,19 @@ jobs:
                   try:
                       row = getter(cfg)
                       status[cfg["key"]] = "refreshed" if row else "out of season (not shown)"
+                      if row:
+                          row["as_of"] = now_et().date().isoformat()   # when this row's data was last verified
                       print(f"{cfg['key']}: {'active' if row else 'out of season'}", file=sys.stderr)
                   except Exception as e:
                       failures.append(f"{cfg['key']}: {e}")
                       row = previous.get(cfg["key"])
+                      try:
+                          age = (now_et().date() - dt.date.fromisoformat(row.get("as_of") or "")).days if row else None
+                      except ValueError:
+                          age = None
+                      if row and (age is None or not 0 <= age <= RETAIN_ROW_DAYS):
+                          warn(f"{cfg['key']}: previous row is {age} days old (limit {RETAIN_ROW_DAYS}); dropping it")
+                          row = None
                       status[cfg["key"]] = ("FAILED - kept last known data" if row else "FAILED - nothing to show")
                       warn(f"{cfg['key']}: {e}; " + ("keeping the previous row" if row else "no previous row"))
                   if row:
