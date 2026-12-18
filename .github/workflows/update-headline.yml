@@ -1523,6 +1523,9 @@ jobs:
           ITA_BROWSER_BUDGET = 100   # seconds for ALL browser work in one run
           ITA_PAGE_TIMEOUT = 15      # seconds per page
           ITA_MAX_OPPONENT_LOOKUPS = 4
+          ITA_HOME_SLUG = "TexasAMUniversityM"
+          ITA_OPP_DIAG = []          # opponent lookups: (name, outcome) for the run summary
+          _ITA_TRIED = set()
           ITA_DIAG = []              # what each ITA retrieval actually returned (written to the run summary)
 
 
@@ -1579,15 +1582,17 @@ jobs:
                       return None
 
               def opponent_slug(self, name):
-                  """On the page already open (Texas A&M's), click the opponent's name in the schedule and
-                  read the team address the site navigates to. Verified by the address shape; never guessed."""
+                  """On Texas A&M's page, click the opponent's name in the schedule and read the team address
+                  the site navigates to. The click must actually LEAVE the Texas A&M page, the destination
+                  must be a different men's team page, and its own heading must name the intended school.
+                  Anything else returns None: no record is better than the wrong team's record."""
                   if self.page is None or self.left() < 8 or self.lookups >= ITA_MAX_OPPONENT_LOOKUPS:
                       return None
                   self.lookups += 1
-                  start_url = ""
+                  home_url = f"{ITA_BASE}/{ITA_HOME_SLUG}/Team"
                   try:
-                      if "TexasAMUniversityM" not in self.page.url:   # the schedule to click on is Texas A&M's page
-                          self.page.goto(f"{ITA_BASE}/TexasAMUniversityM/Team", wait_until="domcontentloaded", timeout=8000)
+                      if ITA_HOME_SLUG not in self.page.url:   # the schedule to click on is Texas A&M's page
+                          self.page.goto(home_url, wait_until="domcontentloaded", timeout=8000)
                           self.page.wait_for_function("document.body && /Dual\\s+Match\\s+Statistics/i.test(document.body.innerText)", timeout=8000)
                       start_url = self.page.url
                       key = norm_team(name)
@@ -1600,17 +1605,42 @@ jobs:
                       if target is None:
                           return None
                       target.click(timeout=4000)
-                      self.page.wait_for_url(re.compile(r"/[A-Za-z0-9_]+M/Team"), timeout=6000)
+                      # success means the address CHANGED to another men's team page, never the starting page
+                      self.page.wait_for_url(
+                          lambda u: u != start_url and bool(re.search(r"/([A-Za-z0-9_]+M)/Team", u))
+                          and re.search(r"/([A-Za-z0-9_]+M)/Team", u)[1] != ITA_HOME_SLUG, timeout=6000)
                       m = re.search(r"/([A-Za-z0-9_]+M)/Team", self.page.url)
-                      return m[1] if m else None
+                      slug = m[1] if m else None
+                      if not slug or slug == ITA_HOME_SLUG or slug in start_url:
+                          return None
+                      if not self._is_team(key):
+                          warn(f"ITA: the page opened for {name} does not name that school; its record is not used")
+                          return None
+                      return slug
                   except Exception:
                       return None
                   finally:
-                      try:
-                          if start_url and self.page.url != start_url:
-                              self.page.goto(start_url, wait_until="domcontentloaded", timeout=8000)
+                      try:   # leave the browser on Texas A&M's page for the next lookup
+                          if ITA_HOME_SLUG not in self.page.url:
+                              self.page.goto(home_url, wait_until="domcontentloaded", timeout=8000)
                       except Exception:
                           pass
+
+              def _is_team(self, key):
+                  """True when a heading of the page just opened names the school `key` (and not Texas A&M)."""
+                  try:
+                      self.page.wait_for_function("document.querySelector('h1, h2') !== null", timeout=8000)   # rendered heading, not the page <title>
+                      heads = self.page.evaluate("Array.from(document.querySelectorAll('h1, h2, h3, title')).slice(0, 12).map(e => (e.innerText || e.textContent || '').trim())")
+                  except Exception:
+                      return False
+                  names = set()
+                  for h in heads:
+                      h = re.sub(r"(?i)\bmen'?s\b|\btennis\b|\bteam\b|\bschedule\b|\broster\b|[|:\u2013\u2014-]\s*ita\b", " ", h)
+                      if h.strip() and len(h) < 90:
+                          names.add(norm_team(h))
+                  if key == norm_team("Texas A&M"):
+                      return False
+                  return key in names and norm_team("Texas A&M") not in names - {key}
 
               def close(self):
                   for obj, fn in ((self.browser, "close"), (self.pw, "stop")):
@@ -1676,12 +1706,21 @@ jobs:
 
           def ita_slug(team_name):
               key = norm_team(team_name)
+              if key == norm_team("Texas A&M"):
+                  return ITA_HOME_SLUG
               slug = ITA_TEAM_SLUGS.get(key) or _ITA_FOUND.get(key)
-              if not slug and _ITA_PAGES.get("TexasAMUniversityM") and ita_browser() and ita_browser().page:
+              if not slug and key not in _ITA_TRIED and _ITA_PAGES.get(ITA_HOME_SLUG) and ita_browser() and ita_browser().page:
+                  _ITA_TRIED.add(key)
                   # the schedule's opponent links are script-driven: let the site itself say where each leads
-                  found = ita_browser().opponent_slug(team_name)
-                  if found:
-                      _ITA_FOUND[key] = slug = found
+                  slug = ita_browser().opponent_slug(team_name)
+                  if slug:
+                      _ITA_FOUND[key] = slug
+                      ITA_OPP_DIAG.append((team_name, "resolved to " + slug))
+                  else:
+                      ITA_OPP_DIAG.append((team_name, "NOT resolved (no navigation or identity mismatch); record omitted"))
+                      PARTIAL.append(("tennis", f"{team_name} opponent page not resolved"))
+              if slug == ITA_HOME_SLUG:   # Texas A&M's own page is never another team's record
+                  return None
               return slug
 
 
@@ -1823,6 +1862,8 @@ jobs:
               read keeps its previous row and is reported as a failure."""
               _POLLS.clear()
               ITA_DIAG.clear()
+              ITA_OPP_DIAG.clear()
+              _ITA_TRIED.clear()
               _ITA_CACHE.clear()
               _ITA_PAGES.clear()
               _ITA_FOUND.clear()
@@ -1880,6 +1921,8 @@ jobs:
               if ITA_DIAG:   # what the ITA site really returned to this runner, so the mechanism is visible
                   lines += ["", "### Tennis (ITA) retrieval", "", "| Team page | Via | HTTP | Bytes | Has stats text | Has record text |", "|---|---|---|---|---|---|"]
                   lines += [f"| {d['slug']} | {d['via']} | {d['http']} | {d['bytes']} | {d['has_stats_text']} | {d['has_record_text']} |" for d in ITA_DIAG]
+                  if ITA_OPP_DIAG:
+                      lines += ["", "Opponent lookups: " + "; ".join(f"{n}: {o}" for n, o in ITA_OPP_DIAG)]
                   br = _BROWSER_LAST[0]
                   if br and br.json_seen:
                       lines += ["", "JSON the ITA page loaded for itself: " + ", ".join(f"`{u}` ({n} B)" for u, n in list(br.json_seen.items())[:8])]
