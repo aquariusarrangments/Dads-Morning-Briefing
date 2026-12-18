@@ -9,34 +9,19 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: briefing
-  cancel-in-progress: false
-
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - name: Install dependencies
         run: pip install requests beautifulsoup4
-
       - name: Scrape and inject
-        id: scrape
-        continue-on-error: true
-        env:
-          HEADLINE_URL: ${{ inputs.headline_url }}
         run: |
           python - index.html <<'PYEOF'
-          # Paste Claude's full Python scraper here (the one from the latest YML)
-          # For brevity in this response, use the scraper logic from the previous successful version
-          # and keep the improved headline scoring if desired.
           import datetime as dt
           import html
           import json
@@ -47,33 +32,119 @@ jobs:
           import requests
           from bs4 import BeautifulSoup
 
-          # ... (include the full scraper code from Claude's latest version here)
-          # Key point: keep the improved headline, record, and next-game logic.
+          HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+          TEXAGS = "https://texags.com/"
+          EASTERN = ZoneInfo("America/New_York")
+          TEAM_ID = "245"
+          ESPN_MBB = "/apis/site/v2/sports/basketball/mens-college-basketball/teams"
+
+          def fetch(url):
+              r = requests.get(url, headers=HEADERS, timeout=20)
+              r.raise_for_status()
+              return r.text
+
+          def espn_json(path):
+              for host in ("site.api.espn.com", "site.web.api.espn.com"):
+                  try:
+                      return json.loads(fetch(f"https://{host}{path}"))
+                  except Exception:
+                      continue
+              raise ValueError("ESPN failed")
+
+          def get_headline():
+              try:
+                  content = fetch(TEXAGS)
+                  m = re.search(r'<a[^>]+href="(/s/\d+/[^"]+)"[^>]*>\s*([^<]{25,140})\s*</a>', content)
+                  if m:
+                      title = html.unescape(m.group(2).strip())
+                      return title, "https://texags.com" + m.group(1)
+              except Exception:
+                  pass
+              return "Latest Story", TEXAGS
+
+          def get_record():
+              try:
+                  team = espn_json(f"{ESPN_MBB}/{TEAM_ID}")["team"]
+                  total = next(i["summary"] for i in team["record"]["items"] if i.get("type") == "total")
+                  rank = team.get("rank")
+                  suffix = f" (No. {rank})" if rank and 1 <= rank <= 25 else ""
+                  return f"🏀 Men’s {total}{suffix}"
+              except Exception:
+                  return "🏀 Men’s"
+
+          def get_next_game():
+              try:
+                  data = espn_json(f"{ESPN_MBB}/{TEAM_ID}/schedule")
+                  now = dt.datetime.now(EASTERN)
+                  for event in data.get("events", []):
+                      comp = event["competitions"][0]
+                      if comp.get("status", {}).get("type", {}).get("state") != "pre":
+                          continue
+                      start = dt.datetime.fromisoformat(event["date"].replace("Z", "+00:00")).astimezone(EASTERN)
+                      if start <= now:
+                          continue
+                      them = next(c for c in comp["competitors"] if str(c["team"]["id"]) != TEAM_ID)
+                      opp = them["team"].get("location") or them["team"]["displayName"]
+                      try:
+                          opp_team = espn_json(f"{ESPN_MBB}/{them['team']['id']}")["team"]
+                          opp_rec = next(i["summary"] for i in opp_team["record"]["items"] if i.get("type") == "total")
+                          suffix = f" ({opp_rec})"
+                      except Exception:
+                          suffix = ""
+                      day = start.strftime("%a")
+                      clock = start.strftime("%-I:%M %p ET")
+                      return f"Next: vs {opp}{suffix} — {day} {clock}"
+              except Exception:
+                  pass
+              return "Next: TBD"
+
+          def inject(page, tag, eid, text, href=None):
+              pat = re.compile(rf'(<{tag}[^>]*id=["\']{eid}["\'][^>]*>)(.*?)(</{tag}>)', re.S | re.I)
+              def repl(m):
+                  open_tag = m.group(1)
+                  if href:
+                      open_tag = re.sub(r'(\shref=)(["\']).*?\2', lambda x: f'{x.group(1)}"{html.escape(href)}"', open_tag)
+                      if "href=" not in open_tag:
+                          open_tag = open_tag[:-1] + f' href="{html.escape(href)}">'
+                  return open_tag + html.escape(text) + m.group(3)
+              new_page, n = pat.subn(repl, page, count=1)
+              return new_page if n else page
+
+          path = "index.html"
+          with open(path, encoding="utf-8") as f:
+              page = f.read()
+
+          headline, hlink = get_headline()
+          record = get_record()
+          nxt = get_next_game()
+
+          page = inject(page, "a", "headline-anchor", headline, href=hlink)
+          page = inject(page, "div", "record-left", record)
+          page = inject(page, "div", "record-right", nxt)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(page)
+
+          print(json.dumps({"headline": headline, "left": record, "right": nxt}))
           PYEOF
 
       - name: Commit if changed
-        id: commit
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add index.html
-          if git diff --cached --quiet; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            git commit -m "Daily briefing update"
+          if ! git diff --cached --quiet; then
+            git commit -m "Daily update"
             git pull --rebase
             git push
-            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Deploy to original drop
-        if: steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+      - name: Deploy
         env:
           SHIP_API_KEY: ${{ secrets.SHIP_API_KEY }}
         run: |
           curl -sS -X POST "https://ship.page/deploy/glory-brie-ahzlh" \
-            -H "Authorization: Bearer ${{ secrets.SHIP_API_KEY }}" \
+            -H "Authorization: Bearer ${SHIP_API_KEY}" \
             -H "Content-Type: text/html" \
             --data-binary @index.html
-          echo ""
-          echo "Deploy complete"
+          echo "Deployed"
