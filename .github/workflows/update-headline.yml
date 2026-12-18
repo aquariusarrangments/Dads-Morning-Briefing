@@ -307,6 +307,82 @@ jobs:
               return gap <= dt.timedelta(days=SEASON_GAP_DAYS) or pre[0] - now <= dt.timedelta(days=PREVIEW_DAYS)
 
 
+          # ---------- television / streaming ----------
+          # Only a recognised network or streaming service is ever shown, under its proper name. Radio,
+          # live-stats links and generic athletics-site links never match, and nothing is guessed.
+          NETWORKS = [  # (canonical name, regex on the compacted text). Longest / most specific first.
+              ("SEC Network+", r"secnetwork\+|secn\+|secplus"),
+              ("SEC Network", r"secnetwork|secn"),
+              ("ESPN+", r"espn\+|espnplus"),
+              ("ESPN2", r"espn2"),
+              ("ESPNU", r"espnu"),
+              ("ESPNews", r"espnews"),
+              ("ESPN", r"espn"),
+              ("ABC", r"abc"),
+              ("CBS Sports Network", r"cbssportsnetwork|cbssn"),
+              ("CBS", r"cbs"),
+              ("FS1", r"fs1|foxsports1"),
+              ("FS2", r"fs2|foxsports2"),
+              ("FOX", r"fox"),
+              ("NBC", r"nbc"),
+              ("Peacock", r"peacock"),
+              ("TNT", r"tnt"),
+              ("TBS", r"tbs"),
+              ("truTV", r"trutv"),
+              ("ACC Network", r"accnetwork|accn"),
+              ("Big Ten Network", r"bigtennetwork|btn"),
+              ("The CW", r"thecw|cwnetwork"),
+              ("Netflix", r"netflix"),
+              ("Prime Video", r"primevideo|amazonprime"),
+              ("Longhorn Network", r"longhornnetwork"),
+          ]
+          _NOT_TV = re.compile(r"radio|audio|listen|podcast|stats?\b|statistic|scoreboard|tickets?|gametracker|"
+                               r"box\s*score|recap|preview|photos?|results|schedule|history|roster|news\b", re.I)
+
+
+          def network_name(text):
+              """A whole network name (or its standard abbreviation) -> canonical name, else None."""
+              t = re.sub(r"^(?:watch|stream|live|tv|on|at|via|\W)+(?:on|at|via)?\s*", "", _norm(text), flags=re.I)
+              compact = re.sub(r"[^a-z0-9+]", "", t.lower())
+              for name, pattern in NETWORKS:
+                  if re.fullmatch(pattern, compact):
+                      return name
+              return None
+
+
+          def broadcasters(strings):
+              """Recognised TV / streaming networks found in a list of strings (link texts, alt text,
+              titles), in order, without duplicates -> 'SEC Network+ / ESPN+' or ''."""
+              found = []
+              for s in strings or []:
+                  s = _norm(str(s))
+                  if not s or len(s) > 60 or _NOT_TV.search(s):
+                      continue
+                  name = network_name(s)
+                  if not name:  # "Watch on ESPN+" style link text
+                      m = re.search(r"\b(?:watch|stream|live|tv|on)\b[:\s]+(?:on\s+)?(.+)$", s, re.I)
+                      name = network_name(m[1]) if m else None
+                  if name and name not in found:
+                      found.append(name)
+              return " / ".join(found)
+
+
+          def espn_broadcasters(competition):
+              """TV and streaming names from an ESPN competition (not radio)."""
+              strings = []
+              for key in ("broadcasts", "geoBroadcasts"):
+                  for b in competition.get(key) or []:
+                      kind = _norm(((b.get("type") or {}).get("shortName") or (b.get("type") or {}).get("name") or "")).lower()
+                      if kind in ("radio", "audio"):
+                          continue
+                      media = b.get("media") or {}
+                      strings += [media.get("shortName"), media.get("name")]
+                      strings += [n for n in (b.get("names") or [])]
+                      if b.get("shortName"):
+                          strings.append(b["shortName"])
+              return broadcasters([s for s in strings if s])
+
+
           # ---------- national poll rankings ----------
           # The team endpoint's "rank" field is unreliable, so rankings come from the poll itself:
           # ESPN's rankings feed (AP Top 25 first, then the Coaches poll, then any other national poll),
@@ -417,12 +493,16 @@ jobs:
                   if n.get("headline"):
                       note = n["headline"].strip()
                       break
+              tv = espn_broadcasters(comp) or espn_broadcasters(e)
               team = (them or {}).get("team") or {}
               name = team.get("location") or team.get("displayName") or ""
               if not team.get("id") or not name or name.strip().upper() in {"TBD", "TBA"}:
                   # a tournament or event whose opponent is not decided: name the event, invent nothing
                   label = note or (e.get("shortName") or e.get("name") or "").strip() or "Postseason"
-                  return {"label": label, "start": start.isoformat(), "timed": bool(timed)}
+                  out = {"label": label, "start": start.isoformat(), "timed": bool(timed)}
+                  if tv:
+                      out["tv"] = tv
+                  return out
               away = us and us.get("homeAway") == "away" and not comp.get("neutralSite")
               label = f"{'at' if away else 'vs.'} {name}"
               if note:
@@ -442,6 +522,8 @@ jobs:
                   out["record"] = record
               if rank:
                   out["rank"] = rank
+              if tv:
+                  out["tv"] = tv
               return out
 
 
@@ -514,43 +596,126 @@ jobs:
               return not (HAS_WOMEN.search(text) and not HAS_MEN.search(text))
 
 
-          def clean_title(raw):
-              """-> (title, where). 'Texas A&M at LSU' -> ('LSU', 'away'); strips poll ranks."""
-              t = " ".join((raw or "").split())
-              t = re.split(r"\s*(?:Opponent:|Links?:|Recap|Box Score|PDF Results)", t)[0]
-              t = re.sub(r"\(\s*#?\d+(?:\s*/\s*#?\d+)?\s*\)\s*", "", t)  # '(#24/25)' / '(#15)' poll ranks
+          # ---- turning a schedule cell into a short label: "vs. UTSA", "at LSU", "Arizona N.I.T." ----
+          EVENT_WORDS = re.compile(
+              r"(?<!\w)(?:Invitational|Invite|Classic|Championships?|Tournament|Intercollegiate|Collegiate|N\.?I\.?T\.?|"
+              r"Open|Challenge|Regionals?|Relays?|Kickoff|Opener|Showdown|Shootout|Cup|Quad|Tri|Triangular|"
+              r"Duals|Meet|Festival|Bash|Fest|Qualifier|Trials|Combine|Match Play|Sprint|Showcase)(?!\w)", re.I)
+          NOT_VARSITY_RE = re.compile(
+              r"high\s*school|\bHS\b|\bprep\b|\byouth\b|middle\s*school|junior\s*(olympic|college)|"
+              r"\bcamps?\b|\bclinic\b|\bcombine\b|all-?comers|open\s*house|\bsigning\b", re.I)
+          VENUE_WORDS = (r"Tennis Center|Natatorium|Stadium|Arena|Field|Course|Complex|Gymnasium|Gym|Center|Club|GC|CC|Park|"
+                         r"Coliseum|Pavilion|Track|Resort|Links|Fieldhouse|Indoor|Facility|Aquatic|Ranch|Campus")
+          HOME_VENUES = re.compile(
+              r"\b(Mitchell Tennis Center|Olsen Field|Blue Bell Park|Reed Arena|Kyle Field|Rec Center Natatorium|"
+              r"Fasken Indoor Track(?: (?:&|and) Field)?|Gilliam Indoor Track(?: Stadium)?|Cain Field|"
+              r"Aggie Park|Watts Cross Country Course|Bryan Golf Course|Traditions Club|Anderson Track(?: (?:&|and) Field)? Complex|"
+              r"Texas A&M Golf Course|Aggie Golf Course|Cox-McFerrin Center|Sports Performance Center)\b", re.I)
+          CITY_STATE = re.compile(r"\s+[A-Z][\w.'-]+(?:\s+[A-Z][\w.'-]+){0,2},\s*[A-Z][A-Za-z]{1,6}\.?\s*$")
+          HOME_CITY = re.compile(r"\s*\bCollege Station(?:,\s*(?:Texas|Tex\.?|TX))?\.?\s*$", re.I)
+          AGGIES = re.compile(r"^(?:texas\s*a\s*(?:&|and)\s*m(?:\s*university)?|aggies?|tamu)$", re.I)
+          MARKERS = {"vs": "home", "vs.": "home", "versus": "home", "v": "home", "at": "away", "@": "away"}
+
+
+          def _norm(s):
+              return " ".join((s or "").split())
+
+
+          def _tidy_text(t, locations=()):
+              """Strip rank tags, Texas A&M, doubled at/vs, venue and city from one text string.
+              Returns (text, where)."""
+              t = _norm(t)
+              for loc in sorted({_norm(x) for x in locations if x}, key=len, reverse=True):
+                  if len(loc) >= 4:
+                      t = re.sub(re.escape(loc), " ", t, flags=re.I)
+              t = re.sub(r"\([^)]*\)", " ", t)   # (#24/25) poll ranks, (women only), (Long Course Meters meet)
+              t = re.split(r"\s*(?:Opponent:|Links?:|Recap\b|Box Score|PDF Results|Live Stats|Watch\b|Listen\b)", t)[0]
+              home_hint = bool(HOME_VENUES.search(t))
+              t = HOME_VENUES.sub(" ", t)
+              t = _norm(t)
               where = ""
-              m = re.match(r"^(?:Texas A&M(?: University)?\s+)?(at|vs\.?|versus)\s+(.*)$", t, re.I)
+              for _ in range(4):  # peel "Texas A&M", "at", "vs." in any order and repetition
+                  m = re.match(r"^(?:texas\s*a\s*(?:&|and)\s*m(?:\s*university)?|aggies?)\b[\s,:-]*(.*)$", t, re.I)
+                  if m and m[1] and not re.fullmatch(EVENT_WORDS.pattern, m[1].strip(), re.I):  # "Texas A&M Invitational" is a name
+                      t = m[1]
+                      continue
+                  m = re.match(r"^(vs\.?|versus|at|@)\s+(.*)$", t, re.I)
+                  if m:
+                      where = where or MARKERS[m[1].lower()]
+                      t = m[2]
+                      continue
+                  break
+              if t.lower().strip('. ') in MARKERS:
+                  t = ""
+              home_hint = bool(HOME_CITY.search(t)) or home_hint
+              t = HOME_CITY.sub("", t)
+              # whatever venue / city text is still stuck on the end: find where it starts
+              starts = []
+              m = CITY_STATE.search(t)
               if m:
-                  where = "away" if m[1].lower() == "at" else "home"
-                  t = m[2]
-              t = re.sub(r"^Texas A&M\s+(at|vs\.?)\s+", "", t, flags=re.I)
-              return t.strip(" *-\u2013"), where
+                  starts.append(m.start())
+              m = re.search(rf"(?<!\w)(?:{VENUE_WORDS})(?!\w)", t)
+              if m:
+                  head = t[:m.start()].rstrip()
+                  prev = re.search(r"\s+[A-Z][\w.'-]*$", head)       # one-word venue name before "Center"
+                  starts.append(prev.start() if prev and prev.start() > 0 else len(head))
+              if starts:
+                  cut = min(starts)
+                  ev = [x for x in EVENT_WORDS.finditer(t[:cut + 1])]
+                  t = t[:ev[-1].end()] if ev else t[:cut]
+              t = t.strip(" *-\u2013,")
+              if not where and home_hint and not EVENT_WORDS.search(t):
+                  where = "home"
+              return t, where
+
+
+          def clean_title(raw, locations=()):
+              """-> (title, where). 'Texas A&M at LSU' -> ('LSU', 'away')."""
+              return _tidy_text(raw, locations)
+
+
+          def label_for(title, where):
+              """vs./at only for a head-to-head opponent. Multi-team events (invitationals, tournaments,
+              championships) are named plainly, and nothing is guessed when the site gives no hint."""
+              if EVENT_WORDS.search(title):
+                  return title
+              return {"away": "at ", "home": "vs. ", "neutral": "vs. "}.get(where, "") + title
 
 
           def _cells(row):
               return [" ".join(c.get_text(" ").split()) for c in row.find_all(["td", "th"])]
 
 
+          def _row_strings(row):
+              """Every visible string, link text, image alt, title and aria-label in a row."""
+              out = list(row.stripped_strings)
+              for tag in row.find_all(True):
+                  for k in ("alt", "title", "aria-label"):
+                      if tag.get(k):
+                          out.append(str(tag[k]))
+              return out
+
+
           def sidearm_games(markup, today=None):
               """Parse the official schedule table (both the /schedule and /schedule/text layouts).
-              Each game: title, where, start, end (dates), timed. Women's-only and non-collegiate
-              events are dropped."""
+              Each game: title, where, start, end (dates), timed, tv. Women's-only events, individual
+              professional events and competitions Texas A&M merely hosts (high school meets) are dropped."""
               soup = BeautifulSoup(markup, "html.parser")
               games, seen = [], set()
               for table in soup.find_all("table"):
-                  idx = {"title": None, "where": None}
+                  idx = {"title": None, "where": None, "loc": None}
                   for row in table.find_all("tr"):
                       cells = _cells(row)
                       if not cells:
                           continue
                       if row.find("th") and not row.find("td"):
-                          low = [c.lower() for c in cells]
-                          for i, c in enumerate(low):
+                          for i, c in enumerate(c.lower() for c in cells):
                               if idx["title"] is None and any(k in c for k in ("opponent", "teams", "team", "event")):
                                   idx["title"] = i
                               if c in ("at", "h/a", "home/away"):
                                   idx["where"] = i
+                              if "location" in c or c in ("venue", "site"):
+                                  idx["loc"] = i
                           continue
                       if len(cells) < 2:
                           continue
@@ -570,27 +735,62 @@ jobs:
                           if end < start:
                               end = start
                       ti = idx["title"] if idx["title"] is not None and idx["title"] < len(cells) else None
-                      if ti is None or DATE_RE.search(cells[ti]) and ti == first:
+                      if ti is None or ti == first:
                           ti = next((i for i in range(first + 1, len(cells))
                                      if cells[i] and not CLOCK_RE.fullmatch(cells[i])
-                                     and cells[i].lower() not in ("home", "away", "neutral", "all day", "tba", "tbd", "h", "a", "n")
+                                     and cells[i].lower() not in ("home", "away", "neutral", "all day", "tba", "tbd", "h", "a", "n", "at", "vs", "vs.")
                                      and not re.match(r"^[WLT],?\s*\d", cells[i])), None)
                       if ti is None:
                           continue
-                      title, where = clean_title(cells[ti])
-                      if not title:
+                      tcells = row.find_all(["td", "th"])
+                      locations = []
+                      if idx["loc"] is not None and idx["loc"] < len(cells):
+                          locations.append(cells[idx["loc"]])
+                      # a bare "at" / "vs." / Home / Away / Neutral cell tells us the setting
+                      where = ""
+                      for i, c in enumerate(cells):
+                          if i in (first, ti):
+                              continue
+                          low = c.lower().strip(". ")
+                          if low in ("at", "vs", "versus", "@"):
+                              where = MARKERS.get(low, MARKERS.get(low + ".", where))
+                          elif low in ("home", "away", "neutral"):
+                              where = where or low
+                      parts = [_norm(x) for x in tcells[ti].stripped_strings if _norm(x)]
+                      keep, marker = [], ""
+                      for part in parts:
+                          low = part.lower().strip(". ")
+                          if low in MARKERS or part.lower() in MARKERS:
+                              marker = marker or MARKERS.get(low, MARKERS.get(part.lower()))
+                          elif AGGIES.match(part) or low in ("home", "away", "neutral"):
+                              continue
+                          else:
+                              keep.append(part)
+                      locations += [x for x in keep[1:] if HOME_VENUES.search(x) or re.search(VENUE_WORDS, x)
+                                    or CITY_STATE.search(" " + x)]
+                      # the event/opponent is the first piece that is not Texas A&M, a marker or a venue
+                      raw = keep[0] if keep else cells[ti]
+                      title, w2 = _tidy_text(raw, locations)
+                      if not title:  # the venue's city was also the opponent ("at Auburn", Auburn): keep the name
+                          title, w2 = _tidy_text(raw)
+                      if not title and keep:
+                          title, w2 = _tidy_text(" ".join(keep), locations)
+                      where = marker or w2 or where
+                      if where not in ("home", "away", "neutral"):
+                          where = ""
+                      row_text = " ".join(cells)
+                      if not where and re.search(r"college station", row_text, re.I) and not EVENT_WORDS.search(title):
+                          where = "home"
+                      if not title or NOT_VARSITY_RE.search(title) or NOT_VARSITY_RE.search(row_text):
                           continue
-                      marker = next((c.lower() for c in cells if c.lower() in ("home", "away", "neutral")), "")
-                      if idx["where"] is not None and idx["where"] < len(cells) and cells[idx["where"]].lower() in ("at", "vs", "vs."):
-                          marker = "away" if cells[idx["where"]].lower() == "at" else "home"
-                      where = where or marker
-                      if not is_mens_event(" ".join(cells), title):
+                      if not is_mens_event(row_text, title):
                           continue
                       key = (start.date(), title)
                       if key in seen:
                           continue  # the page lists every game twice (list view and table view)
                       seen.add(key)
-                      games.append({"title": title, "where": where, "start": start, "end": end, "timed": timed})
+                      games.append({"title": title, "where": where, "start": start, "end": end, "timed": timed,
+                                    "tv": broadcasters(_row_strings(row))})
               if not games:
                   games = _games_from_jsonld(soup, today)
               return games
@@ -614,10 +814,11 @@ jobs:
                           start = start.replace(tzinfo=CENTRAL)
                       name = item.get("name") or ""
                       title, where = clean_title(name)
-                      if not title or not is_mens_event(name, title) or (start.date(), title) in seen:
+                      if not title or NOT_VARSITY_RE.search(name) or not is_mens_event(name, title) or (start.date(), title) in seen:
                           continue
                       seen.add((start.date(), title))
-                      out.append({"title": title, "where": where, "start": start, "end": start, "timed": True})
+                      out.append({"title": title, "where": where, "start": start, "end": start, "timed": True,
+                                  "tv": broadcasters([name, str(item.get("description") or "")])})
               return out
 
 
@@ -649,6 +850,28 @@ jobs:
               raise ValueError("no usable schedule page (" + "; ".join(problems[:4]) + ")")
 
 
+          def dual_record(markup):
+              """W-L counted from the official results column (rows reading 'W, 5-2' / 'L, 3-4'),
+              men's team duals only. None when no result is posted."""
+              soup = BeautifulSoup(markup, "html.parser")
+              wins = losses = 0
+              seen = set()
+              for row in soup.find_all("tr"):
+                  cells = _cells(row)
+                  if not cells or not DATE_RE.search(" ".join(cells[:2])) or not is_mens_event(" ".join(cells)):
+                      continue
+                  text = " ".join(cells)
+                  if NONCOLLEGIATE_RE.search(text) or NOT_VARSITY_RE.search(text):
+                      continue
+                  m = next((re.match(r"^([WL]),?\s*\d", c) for c in cells if re.match(r"^([WL]),?\s*\d", c)), None)
+                  key = " ".join(cells)
+                  if m and key not in seen:
+                      seen.add(key)
+                      wins += m[1] == "W"
+                      losses += m[1] == "L"
+              return f"{wins}-{losses}" if wins + losses else None
+
+
           def sport_from_sidearm(cfg):
               now = now_et()
               day = now.date()
@@ -660,6 +883,10 @@ jobs:
                   m = re.search(r"\bOverall:?\s+(\d{1,2}-\d{1,2})\b", page_text(markup))
                   if m:
                       row["record"] = m[1]
+                  else:
+                      row_rec = dual_record(markup)
+                      if row_rec:
+                          row["record"] = row_rec
               current = [g for g in games if g["end"].date() >= day]
               if current:
                   g = min(current, key=lambda g: (max(g["start"].date(), day), g["start"]))
@@ -668,9 +895,10 @@ jobs:
                       start, timed = dt.datetime(day.year, day.month, day.day, 12, tzinfo=CENTRAL), False
                   else:
                       timed = g["timed"]
-                  prefix = {"away": "at ", "home": "vs. "}.get(g["where"], "")
-                  row["next"] = {"label": prefix + g["title"], "start": start.astimezone(EASTERN).isoformat(),
-                                 "timed": timed}
+                  row["next"] = {"label": label_for(g["title"], g["where"]),
+                                 "start": start.astimezone(EASTERN).isoformat(), "timed": timed}
+                  if g.get("tv"):
+                      row["next"]["tv"] = g["tv"]
               return row
 
 
