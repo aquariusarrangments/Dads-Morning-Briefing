@@ -292,6 +292,19 @@ jobs:
               return out
 
 
+          VISIBLE_AHEAD_DAYS = 7   # a sport is shown only when it competes within this many calendar days
+          _HIDDEN = {}             # sport key -> date it will reappear (for the run summary)
+
+
+          def beyond_window(first_day, today, key):
+              """True (and remembered) when the sport's next competition is more than VISIBLE_AHEAD_DAYS
+              calendar days away. A competition today or under way is never beyond the window."""
+              if (first_day - today).days > VISIBLE_AHEAD_DAYS:
+                  _HIDDEN[key] = first_day - dt.timedelta(days=VISIBLE_AHEAD_DAYS)
+                  return True
+              return False
+
+
           def event_state(event):
               return (event.get("competitions") or [{}])[0].get("status", {}).get("type", {}).get("state")
 
@@ -751,6 +764,10 @@ jobs:
               events = usable_events(espn_events(cfg), now)
               if not is_active(events, now, cfg.get("postseason_pending", 0)):
                   return None
+              if not any(event_state(e) == "in" for e in events):   # a game under way counts as competing today
+                  up = sorted((e for e in events if event_state(e) == "pre"), key=event_start)
+                  if up and beyond_window(event_start(up[0]).astimezone(EASTERN).date(), now.date(), cfg["key"]):
+                      return None   # nothing within 7 days: hidden until 7 days before the next game
               row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
               team = team_page(cfg, TEAM_ID)
               try:
@@ -1748,6 +1765,10 @@ jobs:
               markup, games = fetch_sidearm(cfg)
               if not sidearm_active(games, day):
                   return None  # a valid schedule, but the season has not started or is over
+              ahead = [g for g in games if g["end"].date() >= day
+                       and not (g.get("result") and not EVENT_WORDS.search(g["title"]))]
+              if ahead and beyond_window(min(max(g["start"].date(), day) for g in ahead), day, cfg["key"]):
+                  return None  # nothing within 7 days: hidden until 7 days before the next competition
               row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
               if cfg.get("record"):  # tennis: ITA team page, else the school's "Overall" line, else counted official results
                   rec = ita_record("Texas A&M", now)
@@ -1861,6 +1882,7 @@ jobs:
               A sport that is simply out of season is not a failure. A sport whose source could not be
               read keeps its previous row and is reported as a failure."""
               _POLLS.clear()
+              _HIDDEN.clear()
               ITA_DIAG.clear()
               ITA_OPP_DIAG.clear()
               _ITA_TRIED.clear()
@@ -1880,7 +1902,9 @@ jobs:
                   getter = sport_from_espn if cfg["kind"] == "espn" else sport_from_sidearm
                   try:
                       row = getter(cfg)
-                      status[cfg["key"]] = "refreshed" if row else "out of season (not shown)"
+                      status[cfg["key"]] = ("refreshed" if row else
+                                            f"hidden until {_HIDDEN[cfg['key']].strftime('%b %d')} (next competition is more than {VISIBLE_AHEAD_DAYS} days away)"
+                                            if cfg["key"] in _HIDDEN else "out of season (not shown)")
                       if row:
                           row["as_of"] = now_et().date().isoformat()   # when this row's data was last verified
                       print(f"{cfg['key']}: {'active' if row else 'out of season'}", file=sys.stderr)
