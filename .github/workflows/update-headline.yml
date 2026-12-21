@@ -292,15 +292,25 @@ jobs:
               return out
 
 
-          VISIBLE_AHEAD_DAYS = 7   # a sport is shown only when it competes within this many calendar days
+          VISIBLE_AHEAD_DAYS = 7   # a sport appears this many calendar days before its season (or spring schedule) starts
+          BREAK_DAYS = 28          # a gap this long that also spans the new year is the winter break, not a gap between games
           _HIDDEN = {}             # sport key -> date it will reappear (for the run summary)
 
 
-          def beyond_window(first_day, today, key):
-              """True (and remembered) when the sport's next competition is more than VISIBLE_AHEAD_DAYS
-              calendar days away. A competition today or under way is never beyond the window."""
-              if (first_day - today).days > VISIBLE_AHEAD_DAYS:
-                  _HIDDEN[key] = first_day - dt.timedelta(days=VISIBLE_AHEAD_DAYS)
+          class NoData(Exception):
+              """A source answered but held no schedule at all: an active sport must not vanish because of it."""
+
+
+          def on_extended_break(finished_days, next_day, today, key):
+              """True (and remembered) while a sport sits in an extended break: the last competition ended at
+              least BREAK_DAYS before the next one, and the next is still more than VISIBLE_AHEAD_DAYS away.
+              It returns to view that many days before competition resumes, then stays continuously visible."""
+              if not finished_days:
+                  return False   # no earlier competition this schedule: the season-start rule decides
+              last = max(finished_days)
+              # the winter break: a long gap that spans the new year (a gap inside the spring season never counts)
+              if last.year < next_day.year and (next_day - last).days >= BREAK_DAYS and (next_day - today).days > VISIBLE_AHEAD_DAYS:
+                  _HIDDEN[key] = next_day - dt.timedelta(days=VISIBLE_AHEAD_DAYS)
                   return True
               return False
 
@@ -762,12 +772,10 @@ jobs:
               """-> None when the sport is out of season, else the row. Raises on a failed fetch."""
               now = now_et()
               events = usable_events(espn_events(cfg), now)
+              if not events:
+                  raise NoData("ESPN returned no events")
               if not is_active(events, now, cfg.get("postseason_pending", 0)):
                   return None
-              if not any(event_state(e) == "in" for e in events):   # a game under way counts as competing today
-                  up = sorted((e for e in events if event_state(e) == "pre"), key=event_start)
-                  if up and beyond_window(event_start(up[0]).astimezone(EASTERN).date(), now.date(), cfg["key"]):
-                      return None   # nothing within 7 days: hidden until 7 days before the next game
               row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
               team = team_page(cfg, TEAM_ID)
               try:
@@ -1763,12 +1771,16 @@ jobs:
               now = now_et()
               day = now.date()
               markup, games = fetch_sidearm(cfg)
+              if not games:
+                  raise NoData("the schedule page listed no competitions")
               if not sidearm_active(games, day):
                   return None  # a valid schedule, but the season has not started or is over
               ahead = [g for g in games if g["end"].date() >= day
                        and not (g.get("result") and not EVENT_WORDS.search(g["title"]))]
-              if ahead and beyond_window(min(max(g["start"].date(), day) for g in ahead), day, cfg["key"]):
-                  return None  # nothing within 7 days: hidden until 7 days before the next competition
+              done_days = [g["end"].date() for g in games if g["end"].date() < day
+                           or (g["end"].date() == day and g.get("result"))]
+              if ahead and on_extended_break(done_days, min(max(g["start"].date(), day) for g in ahead), day, cfg["key"]):
+                  return None  # winter break: hidden until 7 days before the spring schedule resumes
               row = {"key": cfg["key"], "emoji": cfg["emoji"], "label": cfg["label"]}
               if cfg.get("record"):  # tennis: ITA team page, else the school's "Overall" line, else counted official results
                   rec = ita_record("Texas A&M", now)
@@ -1903,11 +1915,25 @@ jobs:
                   try:
                       row = getter(cfg)
                       status[cfg["key"]] = ("refreshed" if row else
-                                            f"hidden until {_HIDDEN[cfg['key']].strftime('%b %d')} (next competition is more than {VISIBLE_AHEAD_DAYS} days away)"
+                                            f"hidden until {_HIDDEN[cfg['key']].strftime('%b %d')} (winter break: competition resumes {VISIBLE_AHEAD_DAYS} days later)"
                                             if cfg["key"] in _HIDDEN else "out of season (not shown)")
                       if row:
                           row["as_of"] = now_et().date().isoformat()   # when this row's data was last verified
                       print(f"{cfg['key']}: {'active' if row else 'out of season'}", file=sys.stderr)
+                  except NoData as e:
+                      row = previous.get(cfg["key"])
+                      n = (row or {}).get("next") or {}
+                      try:
+                          age = (now_et().date() - dt.date.fromisoformat((row or {}).get("as_of") or "")).days
+                          over = bool(n.get("start")) and now_et() - dt.datetime.fromisoformat(n["start"]) > dt.timedelta(days=GRACE_DAYS)
+                      except ValueError:
+                          age, over = None, True
+                      if row and age is not None and 0 <= age <= RETAIN_ROW_DAYS and not over:
+                          status[cfg["key"]] = f"no schedule returned; kept last known data ({age} days old)"
+                          warn(f"{cfg['key']}: {e}; keeping the previous row")
+                      else:
+                          row = None
+                          status[cfg["key"]] = "out of season (not shown)"
                   except Exception as e:
                       failures.append(f"{cfg['key']}: {e}")
                       row = previous.get(cfg["key"])
