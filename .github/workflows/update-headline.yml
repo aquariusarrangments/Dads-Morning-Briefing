@@ -390,9 +390,9 @@ jobs:
           # Only a recognised network or streaming service is ever shown, under its proper name. Radio,
           # live-stats links and generic athletics-site links never match, and nothing is guessed.
           NETWORKS = [  # (canonical name, regex on the compacted text). Longest / most specific first.
-              ("SEC Network+", r"secnetwork\+|secn\+|secplus"),
+              ("SEC Network+", r"secnetwork\+|secnetworkplus|secn\+|secnplus|secplus"),
               ("SEC Network", r"secnetwork|secn"),
-              ("ESPN+", r"espn\+|espnplus"),
+              ("ESPN+", r"espn\+|espnplus"),   # (the name is compared with spaces removed: "ESPN Plus", "SEC Network +")
               ("ESPN2", r"espn2"),
               ("ESPNU", r"espnu"),
               ("ESPNews", r"espnews"),
@@ -427,6 +427,31 @@ jobs:
                   if re.fullmatch(pattern, compact):
                       return name
               return None
+
+
+          # Digital streaming services are not television channels: they are shown as
+          # "📡 Live Stream: <service> (<its website>)", never with the television emoji. Only a service
+          # named here is classified this way, and its website is the service's own, never guessed.
+          STREAMING_SERVICES = {"SEC Network+": "ESPN.com", "ESPN+": "ESPN.com", "Peacock": "PeacockTV.com",
+                                "Netflix": "Netflix.com", "Prime Video": "PrimeVideo.com"}
+
+
+          def split_services(tv, stream):
+              """(television names, stream text) from the networks found for an event: streaming services
+              move out of the television line into the stream line, next to any separately confirmed stream
+              provider, without duplicates. Nothing found -> both empty."""
+              channels, services = [], []
+              for n in (tv or "").split(" / "):
+                  if not n:
+                      continue
+                  if n in STREAMING_SERVICES:
+                      services.append(f"{n} ({STREAMING_SERVICES[n]})")
+                  elif n not in channels:
+                      channels.append(n)
+              for n in (stream or "").split(" / "):
+                  if n and n not in services:
+                      services.append(n)
+              return " / ".join(channels), " / ".join(dict.fromkeys(services))
 
 
           def broadcasters(strings):
@@ -728,8 +753,7 @@ jobs:
                   if n.get("headline"):
                       note = n["headline"].strip()
                       break
-              tv = espn_broadcasters(comp) or espn_broadcasters(e)
-              stream = espn_streams(comp, e)
+              tv, stream = split_services(espn_broadcasters(comp) or espn_broadcasters(e), espn_streams(comp, e))
               team = (them or {}).get("team") or {}
               name = team.get("location") or team.get("displayName") or ""
               if not team.get("id") or not name or name.strip().upper() in {"TBD", "TBA"}:
@@ -1860,10 +1884,11 @@ jobs:
                               extra = ", ".join(x for x in (rec, f"#{rk}" if rk else "") if x)
                               return n + (f" ({extra})" if extra else "")
                           nxt["label"] = prefix + " & ".join(one(n, rec, rk) for n, rec, rk in zip(opps, recs, ranks))
-                  if tv:
-                      nxt["tv"] = tv
                   streams = " / ".join(dict.fromkeys(n for x in (same if not EVENT_WORDS.search(g["title"]) else [g])
                                                      for n in (x.get("stream") or "").split(" / ") if n))
+                  tv, streams = split_services(tv, streams)
+                  if tv:
+                      nxt["tv"] = tv
                   if streams:
                       nxt["stream"] = streams
                   row["next"] = nxt
