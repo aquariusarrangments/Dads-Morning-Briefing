@@ -2,12 +2,12 @@ name: Daily briefing update
 
 # Refreshes the TexAgs headline and the live Texas A&M men's sports rows (record, national
 # ranking, next opponent), then redeploys the page.
-# Runs at 4:17 AM and 6:43 AM Eastern, all year (GitHub reads these times in America/New_York, so
+# Runs at 4:17 AM, 6:43 AM, 12:07 PM and 3:07 PM Eastern, all year (GitHub reads these times in America/New_York, so
 # daylight saving time never shifts them) so a game that ended last night is already reflected
 # when Dad sits down with his coffee. The minutes avoid the busy top-of-hour slots. The second run
 # is a safety net, because GitHub can delay or skip scheduled runs.
 # If GitHub ever refuses the "timezone" lines, delete them and use these UTC times instead
-# (they drift one hour with daylight saving):  cron "17 9 * * *"  and  cron "43 11 * * *"
+# (they drift one hour with daylight saving):  cron "17 9 * * *", "43 11 * * *", "7 17 * * *" and "7 20 * * *"
 #
 # Setup: uses the SHIP_API_KEY secret (repo > Settings > Secrets and variables > Actions).
 # This workflow only rewrites two things in index.html: the headline link and the JSON inside
@@ -21,6 +21,10 @@ on:
     - cron: "17 4 * * *"
       timezone: "America/New_York"
     - cron: "43 6 * * *"
+      timezone: "America/New_York"
+    - cron: "7 12 * * *"
+      timezone: "America/New_York"
+    - cron: "7 15 * * *"
       timezone: "America/New_York"
   workflow_dispatch:
     inputs:
