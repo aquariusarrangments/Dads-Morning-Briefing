@@ -265,7 +265,7 @@ jobs:
           # "record": True only where the sport keeps an overall team win-loss record.
           SPORTS = [
               {"key": "football",   "emoji": "🏈", "label": "Football",           "kind": "espn", "path": "football/college-football"},
-              {"key": "basketball", "emoji": "🏀", "label": "Basketball",         "kind": "espn", "path": "basketball/mens-college-basketball", "postseason_pending": 5},
+              {"key": "basketball", "emoji": "🏀", "label": "Basketball",         "kind": "espn", "path": "basketball/mens-college-basketball", "postseason_pending": 5, "ap_only": True},
               {"key": "baseball",   "emoji": "⚾", "label": "Baseball",           "kind": "espn", "path": "baseball/college-baseball", "postseason_pending": 7},
               {"key": "tennis",     "emoji": "🎾", "label": "Tennis",             "kind": "sidearm", "slugs": ["mens-tennis"], "record": True},
               {"key": "golf",       "emoji": "⛳", "label": "Golf",               "kind": "sidearm", "slugs": ["mens-golf", "golf"], "record": False},
@@ -625,6 +625,12 @@ jobs:
               return 2
 
 
+          def _poll_allowed(cfg, poll):
+              """Men's basketball uses the AP Top 25 only: never the Coaches Poll or any other list, even a newer one.
+              A poll that does not name itself AP is not accepted for such a sport."""
+              return not cfg.get("ap_only") or _poll_priority(poll) == 0
+
+
           NOT_A_POLL = re.compile(r"seed|bracket|recruit|player|individual|heisman|\bnet\b|rpi|transfer|draft|class of|"
                                   r"preseason all|all-?american|conference|award|watch ?list|strength|power", re.I)
           IS_A_POLL = re.compile(r"\bap\b|associated press|coach|top\s*25|\bpoll\b|d1baseball|ncbwa|baseball america|usa today|"
@@ -678,7 +684,7 @@ jobs:
                       continue
                   for items, holder in _walk_rank_lists(data):
                       ranks = _ranks_from(items)
-                      if ranks and poll_ok(holder):
+                      if ranks and poll_ok(holder) and _poll_allowed(cfg, holder):
                           _POLL_DATE[cfg["path"]] = _poll_date(holder)
                           return ranks
               return {}
@@ -705,7 +711,7 @@ jobs:
               ranks = {}
               try:
                   data = espn_json(f"/apis/site/v2/sports/{cfg['path']}/rankings")
-                  for poll in sorted((p for p in (data.get("rankings") or []) if poll_ok(p)), key=_poll_priority):
+                  for poll in sorted((p for p in (data.get("rankings") or []) if poll_ok(p) and _poll_allowed(cfg, p)), key=_poll_priority):
                       ranks = _ranks_from(poll.get("ranks"))
                       if ranks:
                           _POLL_DATE[cfg["path"]] = _poll_date(poll)
@@ -784,6 +790,22 @@ jobs:
                   warn(f"{cfg['key']}: opponent record unavailable: {ex}")
                   PARTIAL.append((cfg["key"], "opponent record unavailable"))
               rank = rank_of(cfg, team["id"], (them.get("curatedRank") or {}).get("current"), t)
+              if not rank and cfg.get("ap_only") and not poll_ranks(cfg) and cfg["path"] not in _POLL_STALE:
+                  # the AP poll could not be read this run: keep this same opponent's last verified AP rank
+                  # (same retrieval/publication limits as our own), never another poll
+                  prev_next = (PREVIOUS.get(cfg["key"]) or {}).get("next") or {}
+                  pr = PREVIOUS.get(cfg["key"]) or {}
+                  try:
+                      age = (now.date() - dt.date.fromisoformat(pr.get("rank_as_of") or "")).days
+                  except ValueError:
+                      age = None
+                  try:
+                      pub_age = (now.date() - dt.date.fromisoformat(pr.get("rank_published") or "")).days
+                  except ValueError:
+                      pub_age = None
+                  if (prev_next.get("label") == label and prev_next.get("rank") and age is not None
+                          and 0 <= age <= RANK_KEEP_DAYS and (pub_age is None or 0 <= pub_age <= RANK_KEEP_PUBLISHED_DAYS)):
+                      rank = prev_next["rank"]
               out = {"label": label, "start": start.isoformat(), "timed": bool(timed)}
               if record:
                   out["record"] = record
