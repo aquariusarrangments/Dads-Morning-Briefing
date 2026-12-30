@@ -774,6 +774,60 @@ jobs:
               return {"source": source, "published": _poll_date(poll), "ids": ids, "names": names}
 
 
+          AP_ESPN_PAGES = ["https://www.espn.com/mens-college-basketball/rankings/_/poll/1",   # poll/1 is ESPN's AP Top 25
+                           "https://africa.espn.com/mens-college-basketball/rankings/_/poll/1"]
+          AP_DIAG = []   # (source, what happened): printed on the run page so a failure is never a mystery
+
+
+          def _season_label(today):
+              y = today.year
+              return f"{y}-{(y + 1) % 100:02d}" if today.month >= 7 else f"{y - 1}-{y % 100:02d}"
+
+
+          def _table_ranks(soup, link_re):
+              """Rows of an AP table by their TEAM LINK: [(rank, team name, id or None)]. Independent of how many
+              columns the table has or how its headers span them: each row's rank is its first purely numeric cell
+              and its team is the cell holding the link to a team page. Reading stops when a later table restarts
+              the count, so a second list on the page can never be mixed in."""
+              out, last = [], 0
+              for tr in soup.find_all("tr"):
+                  a = tr.find("a", href=link_re)
+                  if not a:
+                      continue
+                  rank = None
+                  for c in tr.find_all(["td", "th"]):
+                      t = c.get_text(" ", strip=True)
+                      if re.fullmatch(r"\d{1,2}", t):
+                          rank = valid_rank(int(t))
+                          break
+                  name = a.get_text(" ", strip=True)
+                  if not (rank and name):
+                      continue
+                  if rank < last:
+                      break
+                  last = rank
+                  m = link_re.search(a.get("href", ""))
+                  out.append((rank, re.sub(r"\(\d+\)", "", name).strip(), m.group(1) if m and m.groups() else None))
+              return out
+
+
+          def _ap_from_espn_page(markup):
+              from bs4 import BeautifulSoup
+              soup = BeautifulSoup(markup, "html.parser")
+              title = (soup.title.get_text(" ", strip=True) if soup.title else "") or soup.get_text(" ", strip=True)[:300]
+              if not re.search(r"\bAP\b\s+(?:Poll|Top\s*25)|Associated Press", title, re.I) or re.search(r"coach", title, re.I):
+                  raise ValueError(f"the page is not the AP poll (title: {title[:80]!r})")
+              season = _season_label(now_et().date())
+              if season not in title.replace("\u2013", "-"):
+                  raise ValueError(f"the page is not the {season} season's poll (title: {title[:80]!r})")
+              rows = _table_ranks(soup, re.compile(r"/team/_/id/(\d+)"))
+              if len(rows) < 20:
+                  raise ValueError(f"only {len(rows)} ranked teams found in the AP table")
+              ids = {i: r for r, _, i in rows if i}
+              names = {norm_team(n): r for r, n, _ in rows}
+              return {"source": "espn.com", "published": None, "ids": ids, "names": names, "label": title[:90]}
+
+
           def _ap_from_archive(markup):
               from bs4 import BeautifulSoup
               soup = BeautifulSoup(markup, "html.parser")
@@ -791,20 +845,34 @@ jobs:
               if not published:
                   raise ValueError(f"unreadable poll date {m[1]!r}")
               names = {}
-              for table in soup.find_all("table"):
-                  head = [c.get_text(" ", strip=True).lower() for c in (table.find("tr") or table).find_all(["th", "td"])]
-                  if not (head and head[0].startswith("rank") and any(h.startswith("team") for h in head) and any("record" in h for h in head)):
-                      continue
-                  ti = next(i for i, h in enumerate(head) if h.startswith("team"))
-                  for tr in table.find_all("tr")[1:]:
-                      cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
-                      if len(cells) <= ti:
+              rows = _table_ranks(soup, re.compile(r"teamid=(\d+)"))
+              for r, n, _ in rows:
+                  names[norm_team(n)] = r
+              if len(names) < 20:   # no team links: read by header, with every colspan expanded so columns line up
+                  names = {}
+                  for table in soup.find_all("table"):
+                      def grid(tr):
+                          cells = []
+                          for c in tr.find_all(["th", "td"]):
+                              t = c.get_text(" ", strip=True)
+                              cells += [t] * max(1, int(re.sub(r"\D", "", c.get("colspan", "1")) or 1))
+                          return cells
+                      trs = table.find_all("tr")
+                      hi = next((i for i, tr in enumerate(trs) if grid(tr) and grid(tr)[0].lower().startswith(("rank", "rk"))
+                                 and any(h.lower().startswith("team") for h in grid(tr))), None)
+                      if hi is None:
                           continue
-                      rank = valid_rank(re.sub(r"\D", "", cells[0]) or None)
-                      team = re.sub(r"\(\d+\)|\bt\b", " ", cells[ti]).strip()   # "(31)" = first-place votes
-                      if rank and team:
-                          names[norm_team(team)] = rank
-                  break
+                      head = grid(trs[hi])
+                      ti = next(i for i, h in enumerate(head) if h.lower().startswith("team"))
+                      for tr in trs[hi + 1:]:
+                          cells = grid(tr)
+                          if len(cells) <= ti:
+                              continue
+                          rank = valid_rank(int(cells[0])) if re.fullmatch(r"\d{1,2}", cells[0]) else None
+                          team = re.sub(r"\(\d+\)", " ", cells[ti]).strip()
+                          if rank and team:
+                              names[norm_team(team)] = rank
+                      break
               if len(names) < 20:
                   raise ValueError(f"the archive's AP table has only {len(names)} teams")
               return {"source": "collegepollarchive.com", "published": published, "ids": {}, "names": names}
@@ -823,22 +891,37 @@ jobs:
                   return _AP
               _AP_TRIED.add("done")
               got = None
+              AP_DIAG.clear()
               try:
                   data = espn_json(f"/apis/site/v2/sports/{cfg['path']}/rankings")
                   cands = [p for p in (data.get("rankings") or []) if poll_ok(p) and _poll_priority(p) == 0]
                   polls = [x for x in (_ap_from_espn_poll(p, "espn.com") for p in cands) if x]
                   if polls:
                       got = max(polls, key=lambda x: x.get("published") or "")
+                      AP_DIAG.append(("ESPN rankings feed", f"AP poll read: {len(got['ids'])} teams, dated {got['published'] or 'undated'}"))
                   else:
+                      AP_DIAG.append(("ESPN rankings feed", "answered, but no AP poll with ranks (lists: " + (", ".join(str(p.get("name") or p.get("shortName") or "?") for p in data.get("rankings") or []) or "nothing") + ")"))
                       warn(f"{cfg['key']}: ESPN's rankings feed has no AP poll with ranks (it lists: "
                            f"{', '.join(str(p.get('name') or p.get('shortName') or '?') for p in data.get('rankings') or []) or 'nothing'})")
               except Exception as e:
+                  AP_DIAG.append(("ESPN rankings feed", f"unavailable: {e}"))
                   warn(f"{cfg['key']}: ESPN rankings feed unavailable ({e})")
+              for url in ([] if got else AP_ESPN_PAGES):
+                  try:
+                      got = _ap_from_espn_page(fetch(url))
+                      AP_DIAG.append(("ESPN AP poll page", f"read: {len(got['ids'])} teams ({got['label']})"))
+                      break
+                  except Exception as e:
+                      AP_DIAG.append(("ESPN AP poll page", f"failed: {e}"))
+                      warn(f"{cfg['key']}: ESPN AP poll page unavailable ({e})")
               if not got:
                   try:
                       ranks = _poll_from_web(cfg)    # AP-only through _poll_allowed
                       if ranks:
                           got = {"source": "espn.com", "published": _POLL_DATE.get(cfg["path"]), "ids": ranks, "names": {}}
+                          AP_DIAG.append(("ESPN rankings page (embedded data)", f"AP poll read: {len(ranks)} teams"))
+                      else:
+                          AP_DIAG.append(("ESPN rankings page (embedded data)", "no AP list found"))
                   except Exception as e:
                       warn(f"{cfg['key']}: ESPN rankings page unavailable ({e})")
               if got and not _ap_fresh(got):
@@ -847,13 +930,16 @@ jobs:
               if not got:
                   try:
                       got = _ap_from_archive(fetch(AP_ARCHIVE_URL))
+                      AP_DIAG.append(("College Poll Archive", f"AP poll read: {len(got['names'])} teams, dated {got['published']}"))
                       if not _ap_fresh(got):
                           warn(f"{cfg['key']}: the archive's latest AP poll is dated {got['published']}; too old to call current")
                           got = None
                   except Exception as e:
+                      AP_DIAG.append(("College Poll Archive", f"failed: {e}"))
                       warn(f"{cfg['key']}: College Poll Archive AP poll unavailable ({e})")
               if got:
                   got["retrieved"] = now_et().date().isoformat()
+                  got.pop("label", None)
               else:
                   prev = PREV_AP or {}
                   try:
@@ -863,6 +949,7 @@ jobs:
                   if (prev.get("source") and (prev.get("names") or prev.get("ids")) and age is not None
                           and 0 <= age <= RANK_KEEP_DAYS and _ap_fresh(prev)):
                       got = dict(prev)
+                      AP_DIAG.append(("Stored AP poll", f"kept: published {prev.get('published')}, read {prev.get('retrieved')} ({prev['source']})"))
                       warn(f"{cfg['key']}: no AP poll could be read; keeping the stored AP poll of {prev.get('published')} ({prev['source']})")
                       PARTIAL.append((cfg["key"], f"AP rankings kept from {prev.get('published')}"))
               _AP.clear()
@@ -2178,6 +2265,11 @@ jobs:
               lines = ["## Briefing refresh", "", "| Source | Result |", "|---|---|",
                        f"| Headline | {'refreshed: ' + headline if headline_ok else 'FAILED - kept last known headline'} |"]
               lines += [f"| {k} | {v} |" for k, v in status.items()]
+              if AP_DIAG:   # every AP source tried for men's basketball, and what each one returned
+                  lines += ["", "### Basketball AP Top 25 retrieval", "", "| Source | Result |", "|---|---|"]
+                  lines += [f"| {a} | {str(b).replace('|', '/')[:300]} |" for a, b in AP_DIAG]
+                  if _AP:
+                      lines += ["", f"Used: AP poll of {_AP.get('published') or 'undated'} from {_AP.get('source')} ({len(_AP.get('names') or _AP.get('ids') or {})} teams)."]
               if ITA_DIAG:   # what the ITA site really returned to this runner, so the mechanism is visible
                   lines += ["", "### Tennis (ITA) retrieval", "", "| Team page | Via | HTTP | Bytes | Has stats text | Has record text |", "|---|---|---|---|---|---|"]
                   lines += [f"| {d['slug']} | {d['via']} | {d['http']} | {d['bytes']} | {d['has_stats_text']} | {d['has_record_text']} |" for d in ITA_DIAG]
