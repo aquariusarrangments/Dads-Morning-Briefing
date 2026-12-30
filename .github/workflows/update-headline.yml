@@ -736,8 +736,157 @@ jobs:
               return ranks
 
 
-          def rank_of(cfg, team_id, curated=None, page=None):
+          # ---------- men's basketball: the AP Top 25, and only the AP Top 25 ----------
+          # Sources, in order: ESPN's rankings feed (an AP poll that actually carries ranks), ESPN's rankings page,
+          # the College Poll Archive's latest AP poll, then the last AP poll this workflow verified and stored in the
+          # page (#live-data "ap_basketball"). The Coaches Poll, seeds, NET and every other list are never read.
+          # A poll that WAS read and does not list a team means "unranked"; no poll at all means "unknown".
+          AP_ARCHIVE_URL = "https://collegepollarchive.com/basketball/men/ap/seasons.cfm"
+          AP_TITLE = re.compile(r"([A-Z][a-z]+\.? \d{1,2}, \d{4})\s+AP\s+Men.?s\s+Basketball\s+Poll", re.I)
+          AP_MAX_AGE = 60        # an AP poll published longer ago than this is not "current" (a new season, a lost season)
+          _AP = {}               # this run's AP poll: {"source","published","retrieved","ids":{id:rank},"names":{norm:rank}}
+          _AP_TRIED = set()
+          PREV_AP = {}           # the poll stored in the page by an earlier run
+
+
+          def _ap_names(team):
+              out = set()
+              for k in ("location", "displayName", "shortDisplayName"):
+                  v = team.get(k) if isinstance(team, dict) else None
+                  if isinstance(v, str) and v.strip():
+                      out.add(norm_team(v))
+              return out
+
+
+          def _ap_from_espn_poll(poll, source):
+              ids, names = {}, {}
+              for r in poll.get("ranks") or []:
+                  team = r.get("team") if isinstance(r, dict) else None
+                  rank = valid_rank(r.get("current")) if isinstance(r, dict) else None
+                  if not (team and rank):
+                      continue
+                  if team.get("id") is not None:
+                      ids[str(team["id"])] = rank
+                  for n in _ap_names(team):
+                      names[n] = rank
+              if len(ids) < 20 and len(names) < 20:
+                  return None
+              return {"source": source, "published": _poll_date(poll), "ids": ids, "names": names}
+
+
+          def _ap_from_archive(markup):
+              from bs4 import BeautifulSoup
+              soup = BeautifulSoup(markup, "html.parser")
+              text = soup.get_text(" ", strip=True)
+              m = AP_TITLE.search(text)
+              if not m:
+                  raise ValueError("the archive page does not name the AP poll's date")
+              published = None
+              for fmt in ("%B %d, %Y", "%b %d, %Y", "%b. %d, %Y"):
+                  try:
+                      published = dt.datetime.strptime(m[1], fmt).date().isoformat()
+                      break
+                  except ValueError:
+                      pass
+              if not published:
+                  raise ValueError(f"unreadable poll date {m[1]!r}")
+              names = {}
+              for table in soup.find_all("table"):
+                  head = [c.get_text(" ", strip=True).lower() for c in (table.find("tr") or table).find_all(["th", "td"])]
+                  if not (head and head[0].startswith("rank") and any(h.startswith("team") for h in head) and any("record" in h for h in head)):
+                      continue
+                  ti = next(i for i, h in enumerate(head) if h.startswith("team"))
+                  for tr in table.find_all("tr")[1:]:
+                      cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
+                      if len(cells) <= ti:
+                          continue
+                      rank = valid_rank(re.sub(r"\D", "", cells[0]) or None)
+                      team = re.sub(r"\(\d+\)|\bt\b", " ", cells[ti]).strip()   # "(31)" = first-place votes
+                      if rank and team:
+                          names[norm_team(team)] = rank
+                  break
+              if len(names) < 20:
+                  raise ValueError(f"the archive's AP table has only {len(names)} teams")
+              return {"source": "collegepollarchive.com", "published": published, "ids": {}, "names": names}
+
+
+          def _ap_fresh(poll):
+              try:
+                  return 0 <= (now_et().date() - dt.date.fromisoformat(poll["published"])).days <= AP_MAX_AGE
+              except (KeyError, TypeError, ValueError):
+                  return poll.get("published") is None   # an undated live feed poll is accepted; a dated old one is not
+
+
+          def ap_poll(cfg):
+              """This run's verified AP poll (see the order above), or {} when none could be read or trusted."""
+              if "done" in _AP_TRIED:
+                  return _AP
+              _AP_TRIED.add("done")
+              got = None
+              try:
+                  data = espn_json(f"/apis/site/v2/sports/{cfg['path']}/rankings")
+                  cands = [p for p in (data.get("rankings") or []) if poll_ok(p) and _poll_priority(p) == 0]
+                  polls = [x for x in (_ap_from_espn_poll(p, "espn.com") for p in cands) if x]
+                  if polls:
+                      got = max(polls, key=lambda x: x.get("published") or "")
+                  else:
+                      warn(f"{cfg['key']}: ESPN's rankings feed has no AP poll with ranks (it lists: "
+                           f"{', '.join(str(p.get('name') or p.get('shortName') or '?') for p in data.get('rankings') or []) or 'nothing'})")
+              except Exception as e:
+                  warn(f"{cfg['key']}: ESPN rankings feed unavailable ({e})")
+              if not got:
+                  try:
+                      ranks = _poll_from_web(cfg)    # AP-only through _poll_allowed
+                      if ranks:
+                          got = {"source": "espn.com", "published": _POLL_DATE.get(cfg["path"]), "ids": ranks, "names": {}}
+                  except Exception as e:
+                      warn(f"{cfg['key']}: ESPN rankings page unavailable ({e})")
+              if got and not _ap_fresh(got):
+                  warn(f"{cfg['key']}: the AP poll from {got['source']} is dated {got['published']}; too old to call current")
+                  got = None
+              if not got:
+                  try:
+                      got = _ap_from_archive(fetch(AP_ARCHIVE_URL))
+                      if not _ap_fresh(got):
+                          warn(f"{cfg['key']}: the archive's latest AP poll is dated {got['published']}; too old to call current")
+                          got = None
+                  except Exception as e:
+                      warn(f"{cfg['key']}: College Poll Archive AP poll unavailable ({e})")
+              if got:
+                  got["retrieved"] = now_et().date().isoformat()
+              else:
+                  prev = PREV_AP or {}
+                  try:
+                      age = (now_et().date() - dt.date.fromisoformat(prev.get("retrieved") or "")).days
+                  except ValueError:
+                      age = None
+                  if (prev.get("source") and (prev.get("names") or prev.get("ids")) and age is not None
+                          and 0 <= age <= RANK_KEEP_DAYS and _ap_fresh(prev)):
+                      got = dict(prev)
+                      warn(f"{cfg['key']}: no AP poll could be read; keeping the stored AP poll of {prev.get('published')} ({prev['source']})")
+                      PARTIAL.append((cfg["key"], f"AP rankings kept from {prev.get('published')}"))
+              _AP.clear()
+              if got:
+                  _AP.update(got)
+              return _AP
+
+
+          def ap_rank(cfg, team_id, names):
+              poll = ap_poll(cfg)
+              if not poll:
+                  return None
+              if poll.get("ids") and str(team_id) in poll["ids"]:
+                  return poll["ids"][str(team_id)]
+              for n in {norm_team(x) for x in (names or []) if isinstance(x, str) and x.strip()}:
+                  if n in (poll.get("names") or {}):
+                      return poll["names"][n]
+              return None
+
+
+          def rank_of(cfg, team_id, curated=None, page=None, names=None):
               """National rank (1-25) or None. When a poll answered, being absent from it means unranked."""
+              if cfg.get("ap_only"):
+                  return ap_rank(cfg, team_id, names)
               ranks = poll_ranks(cfg)
               if ranks:
                   return ranks.get(str(team_id))
@@ -789,23 +938,9 @@ jobs:
               except Exception as ex:
                   warn(f"{cfg['key']}: opponent record unavailable: {ex}")
                   PARTIAL.append((cfg["key"], "opponent record unavailable"))
-              rank = rank_of(cfg, team["id"], (them.get("curatedRank") or {}).get("current"), t)
-              if not rank and cfg.get("ap_only") and not poll_ranks(cfg) and cfg["path"] not in _POLL_STALE:
-                  # the AP poll could not be read this run: keep this same opponent's last verified AP rank
-                  # (same retrieval/publication limits as our own), never another poll
-                  prev_next = (PREVIOUS.get(cfg["key"]) or {}).get("next") or {}
-                  pr = PREVIOUS.get(cfg["key"]) or {}
-                  try:
-                      age = (now.date() - dt.date.fromisoformat(pr.get("rank_as_of") or "")).days
-                  except ValueError:
-                      age = None
-                  try:
-                      pub_age = (now.date() - dt.date.fromisoformat(pr.get("rank_published") or "")).days
-                  except ValueError:
-                      pub_age = None
-                  if (prev_next.get("label") == label and prev_next.get("rank") and age is not None
-                          and 0 <= age <= RANK_KEEP_DAYS and (pub_age is None or 0 <= pub_age <= RANK_KEEP_PUBLISHED_DAYS)):
-                      rank = prev_next["rank"]
+              rank = rank_of(cfg, team["id"], (them.get("curatedRank") or {}).get("current"), t,
+                             names=[team.get("location"), team.get("displayName"), team.get("shortDisplayName"),
+                                    (t or {}).get("location"), (t or {}).get("displayName")])
               out = {"label": label, "start": start.isoformat(), "timed": bool(timed)}
               if record:
                   out["record"] = record
@@ -839,8 +974,18 @@ jobs:
                   if us and us.get("curatedRank"):
                       curated = us["curatedRank"].get("current")
                       break
-              rank = rank_of(cfg, TEAM_ID, curated, team)
-              if rank:
+              rank = rank_of(cfg, TEAM_ID, curated, team, names=["Texas A&M", team.get("location"), team.get("displayName")])
+              if cfg.get("ap_only"):
+                  # men's basketball: the AP Top 25 only. `rank` is None either because A&M is genuinely not in a
+                  # poll that WAS read, or because no AP poll could be read at all; those are told apart here.
+                  if not ap_poll(cfg):
+                      RANK_PROBLEMS.append(f"{cfg['key']} rankings: no AP Top 25 could be read and no verified one is stored")
+                  elif rank:
+                      row["rank"] = rank
+                      row["rank_as_of"] = _AP["retrieved"]
+                      if _AP.get("published"):
+                          row["rank_published"] = _AP["published"]
+              elif rank:
                   row["rank"] = rank
                   row["rank_as_of"] = now.date().isoformat()
                   pub = _POLL_DATE.get(cfg["path"])
@@ -1923,6 +2068,18 @@ jobs:
 
           # ---------- put it together ----------
 
+          def load_previous_ap(page):
+              m = re.search(r'<script type="application/json" id="live-data">(.*?)</script>', page, re.S)
+              try:
+                  ap = json.loads(m[1]).get("ap_basketball")
+                  if (isinstance(ap, dict) and ap.get("source") in ("espn.com", "collegepollarchive.com")
+                          and isinstance(ap.get("names", {}), dict) and isinstance(ap.get("ids", {}), dict)):
+                      return ap
+              except Exception:
+                  pass
+              return {}
+
+
           def load_previous(page):
               m = re.search(r'<script type="application/json" id="live-data">(.*?)</script>', page, re.S)
               try:
@@ -1955,6 +2112,8 @@ jobs:
               PARTIAL.clear()
               _POLL_DATE.clear()
               _POLL_STALE.clear()
+              _AP.clear()
+              _AP_TRIED.clear()
               _PUBLISHED.clear()
               _RANKS.clear()
               RANK_PROBLEMS.clear()
@@ -2064,8 +2223,11 @@ jobs:
 
 
           def inject_live(page, rows, headline_as_of=None):
-              payload = json.dumps({"updated": now_et().date().isoformat(), "headline_as_of": headline_as_of, "sports": rows},
-                                   ensure_ascii=False).replace("</", "<\\/")
+              doc = {"updated": now_et().date().isoformat(), "headline_as_of": headline_as_of, "sports": rows}
+              keep = _AP if _AP else (PREV_AP if PREV_AP.get("source") else None)
+              if keep and any(r.get("key") == "basketball" for r in rows):
+                  doc["ap_basketball"] = keep   # the last verified AP poll, so a failed fetch never loses it
+              payload = json.dumps(doc, ensure_ascii=False).replace("</", "<\\/")
               pattern = re.compile(r'(<script type="application/json" id="live-data">)(.*?)(</script>)', re.S)
               page, n = pattern.subn(lambda m: m[1] + payload + m[3], page, count=1)
               if n != 1:
@@ -2089,6 +2251,8 @@ jobs:
                   warn(f"headline: {e}")
                   problems.append("headline")
               prev_headline_date = previous_meta(page)
+              PREV_AP.clear()
+              PREV_AP.update(load_previous_ap(page))
               rows, failures, status = collect_sports(load_previous(page))
               problems += failures
 
